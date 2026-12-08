@@ -34,8 +34,8 @@ def count(job):
 
     content, image_path = job
     parts = []
-    for seg in content.split("<image>"):
-        if parts:
+    for i, seg in enumerate(content.split("<image>")):
+        if i:
             parts.append({"type": "image"})
         if seg:
             parts.append({"type": "text", "text": seg})

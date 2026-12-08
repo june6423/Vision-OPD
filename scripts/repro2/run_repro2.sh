@@ -61,17 +61,23 @@ stop_group() {
   kill -9 -- "-$1" 2>/dev/null || true
 }
 
-# ---------- checks at the start (fallback rows: GPU in use, free disk) ----------
-check_gpus() {
-  local attempt busy
+# ---------- GPU check (fallback row: GPU in use), at the start, before each vLLM server start and before S3 ----------
+check_gpus() {  # label, then the GPU indexes to check
+  local label=$1; shift
+  local want=" $* " attempt busy
   for attempt in 0 1 2 3; do
+    echo "GPU check ($label, check $attempt) $(date -Is)"
+    nvidia-smi --query-gpu=index,uuid,memory.used --format=csv,noheader
+    nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
     busy=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits \
-      | awk -F', ' '$1==0||$1==1||$1==2||$1==4||$1==5 { if ($2 > 1024) print $1":"$2 }')
+      | awk -F', ' -v want="$want" 'index(want, " " $1 " ") && $2 > 1024 { print $1 ":" $2 }' | tr '\n' ' ')
     [[ -z "$busy" ]] && return 0
-    echo "GPU in use at start (MiB): $busy (check $attempt)"
+    echo "GPU in use (index:MiB): $busy ($label, check $attempt)"
     (( attempt < 3 )) && sleep 600
   done
-  echo "STOP: a GPU of Definition 1 stays in use. ET sends QUESTION to DT."
+  echo "STOP: GPU in use after 3 checks ($label): $busy. Processes:"
+  nvidia-smi --query-compute-apps=gpu_uuid,pid,process_name,used_memory --format=csv,noheader
+  echo "ET sends QUESTION to DT."
   exit 10
 }
 check_disk() {
@@ -79,7 +85,7 @@ check_disk() {
   avail=$(df --output=avail -BG "$OUT" | tail -1 | tr -dc '0-9')
   if (( avail < 100 )); then echo "STOP: free disk ${avail}G is below 100 GB. ET sends QUESTION to DT."; exit 11; fi
 }
-check_gpus
+check_gpus start 0 1 2 4 5
 check_disk
 
 ( while true; do
@@ -143,6 +149,7 @@ stage_time stage S1 $((SECONDS - t0))
 
 # ---------- judge server (GPU 5) for S2 to S5 ----------
 JUDGE_PORT=$(free_port)
+check_gpus judge-server 5
 CUDA_VISIBLE_DEVICES=$JUDGE_GPU setsid vllm serve "$JUDGE_DIR" --served-model-name "$JUDGE_NAME" \
   --host 127.0.0.1 --port "$JUDGE_PORT" --tensor-parallel-size 1 --gpu-memory-utilization 0.85 \
   --max-model-len 16384 > "$OUT/logs/judge_server.log" 2>&1 &
@@ -163,6 +170,7 @@ eval_model() {  # tag model_dir [stop_after_first_benchmark]
   done
   if (( ${#todo[@]} == 0 )) && [[ -f "$OUT/prompts/$tag.json" ]]; then return 0; fi
   port=$(free_port)
+  check_gpus "server-$tag" 0 1 2 4
   CUDA_VISIBLE_DEVICES=$MODEL_GPUS setsid vllm serve "$dir" --served-model-name "$tag" --host 127.0.0.1 \
     --port "$port" --data-parallel-size 4 --tensor-parallel-size 1 --max-model-len 32768 \
     --gpu-memory-utilization "$EVAL_GPU_UTIL" --trust-remote-code --dtype bfloat16 \
@@ -222,6 +230,7 @@ else
       if [[ -e "$OUT/$f" ]]; then n=1; while [[ -e "$OUT/failed_$n/$f" ]]; do n=$((n + 1)); done
         mkdir -p "$OUT/failed_$n"; mv "$OUT/$f" "$OUT/failed_$n/"; fi
     done
+    check_gpus "S3-attempt-$attempt" 0 1 2 4
     rc=0; train_once || rc=$?
     if [[ -f "$OUT/WATCH_STOP.txt" ]]; then
       echo "STOP: $(cat "$OUT/WATCH_STOP.txt"). ET sends QUESTION to DT with the log."

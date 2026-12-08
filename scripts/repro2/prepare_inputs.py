@@ -66,8 +66,8 @@ class PromptCounter:
 
     def count(self, content, image_path):
         parts = []
-        for seg in content.split("<image>"):
-            if parts:
+        for i, seg in enumerate(content.split("<image>")):
+            if i:
                 parts.append({"type": "image"})
             if seg:
                 parts.append({"type": "text", "text": seg})
