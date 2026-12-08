@@ -154,6 +154,8 @@ trap 'cleanup; kill $SAMPLER_GPU $SAMPLER 2>/dev/null || true' EXIT
 # ---------- S1 ----------
 TEST_FREQ=10
 [[ "$PILOT" == 1 ]] && TEST_FREQ=1  # pilot: in-training evaluation after each update
+VAL_BATCH_SIZE=80  # items in one batch of the in-training evaluation (decision of dt_silo2)
+[[ "$PILOT" == 1 ]] && VAL_BATCH_SIZE=40  # pilot: 2 batches of the 80 fast-set items
 TRAIN_ARGS=(
   "data.train_files=[\"$OUT/inputs/train.parquet\"]"
   "data.val_files=[\"$OUT/inputs/val_fast.parquet\"]"
@@ -169,6 +171,7 @@ TRAIN_ARGS=(
   "trainer.rollout_data_dir=$OUT/rollouts"
   "trainer.validation_data_dir=$OUT/evalsteps_raw"
   "trainer.test_freq=$TEST_FREQ"
+  "data.val_batch_size=$VAL_BATCH_SIZE"
   trainer.val_before_train=True
   actor_rollout_ref.actor.calculate_entropy=True
   'trainer.logger=["console","tensorboard","file"]'

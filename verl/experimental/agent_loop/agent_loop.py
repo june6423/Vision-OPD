@@ -386,6 +386,10 @@ def register(agent_name: str):
 class AgentLoopWorker:
     """Agent loop worker takes a batch of messages and run each message in an agent loop."""
 
+    # pixel_values tensors of the current generate_sequences call; a request whose pixel_values are equal
+    # (torch.equal) to an earlier one keeps that tensor object, so the responses of one prompt hold one copy
+    _shared_pixel_values: Optional[list] = None
+
     def __init__(
         self,
         config: DictConfig,
@@ -538,6 +542,7 @@ class AgentLoopWorker:
         )
 
         tasks = []
+        self._shared_pixel_values = []
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items()}
@@ -547,7 +552,10 @@ class AgentLoopWorker:
                     self._run_agent_loop(sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
                 )
             )
-        outputs = await asyncio.gather(*tasks)
+        try:
+            outputs = await asyncio.gather(*tasks)
+        finally:
+            self._shared_pixel_values = None
 
         output = self._postprocess(outputs)
 
@@ -748,6 +756,16 @@ class AgentLoopWorker:
         if image_grid_thw is not None:
             images_seqlens = torch.repeat_interleave(image_grid_thw[:, 1] * image_grid_thw[:, 2], image_grid_thw[:, 0])
             multi_modal_inputs["images_seqlens"] = images_seqlens
+        pixel_values = multi_modal_inputs.get("pixel_values")
+        if self._shared_pixel_values is not None and pixel_values is not None:
+            for earlier in self._shared_pixel_values:
+                if earlier.shape == pixel_values.shape and earlier.dtype == pixel_values.dtype and torch.equal(
+                    earlier, pixel_values
+                ):
+                    multi_modal_inputs["pixel_values"] = earlier
+                    break
+            else:
+                self._shared_pixel_values.append(pixel_values)
         return multi_modal_inputs
 
     def _compute_position_ids(self, input_ids, attention_mask, multi_modal_inputs) -> torch.Tensor:

@@ -1568,7 +1568,9 @@ class RayPPOTrainer:
         engine_dump_fields: dict[str, list] = defaultdict(list)
         val_start = time.time()
 
+        val_batch_rows = []  # (batch index, items, start, end) of each validation batch
         for test_data in self.val_dataloader:
+            batch_start = time.time()
             test_batch = DataProto.from_single_dict(test_data)
 
             if "uid" not in test_batch.non_tensor_batch:
@@ -1656,6 +1658,7 @@ class RayPPOTrainer:
                 sample_turns.append(test_batch.non_tensor_batch["__num_turns__"])
 
             data_source_lst.append(test_batch.non_tensor_batch.get("data_source", ["unknown"] * reward_tensor.shape[0]))
+            val_batch_rows.append((len(val_batch_rows), len(test_batch), batch_start, time.time()))
 
         self._maybe_log_val_generations(inputs=sample_inputs, outputs=sample_outputs, scores=sample_scores)
 
@@ -1677,6 +1680,13 @@ class RayPPOTrainer:
                     f.write("step\tstart\tend\tseconds\n")
                 val_end = time.time()
                 f.write(f"{self.global_steps}\t{val_start:.3f}\t{val_end:.3f}\t{val_end - val_start:.3f}\n")
+            batch_path = os.path.join(val_data_dir, "val_batch_seconds.tsv")
+            new_file = not os.path.exists(batch_path)
+            with open(batch_path, "a") as f:
+                if new_file:
+                    f.write("step\tbatch\titems\tstart\tend\tseconds\n")
+                for b, n, t0, t1 in val_batch_rows:
+                    f.write(f"{self.global_steps}\t{b}\t{n}\t{t0:.3f}\t{t1:.3f}\t{t1 - t0:.3f}\n")
 
         for key_info, lst in reward_extra_infos_dict.items():
             assert len(lst) == 0 or len(lst) == len(sample_scores), f"{key_info}: {len(lst)=}, {len(sample_scores)=}"
