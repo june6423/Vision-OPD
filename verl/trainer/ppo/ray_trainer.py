@@ -1566,6 +1566,7 @@ class RayPPOTrainer:
         sample_turns = []
         sample_uids = []
         engine_dump_fields: dict[str, list] = defaultdict(list)
+        val_start = time.time()
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -1669,6 +1670,13 @@ class RayPPOTrainer:
                 reward_extra_infos_dict={**reward_extra_infos_dict, **engine_dump_fields},
                 dump_path=val_data_dir,
             )
+            seconds_path = os.path.join(val_data_dir, "val_seconds.tsv")
+            new_file = not os.path.exists(seconds_path)
+            with open(seconds_path, "a") as f:
+                if new_file:
+                    f.write("step\tstart\tend\tseconds\n")
+                val_end = time.time()
+                f.write(f"{self.global_steps}\t{val_start:.3f}\t{val_end:.3f}\t{val_end - val_start:.3f}\n")
 
         for key_info, lst in reward_extra_infos_dict.items():
             assert len(lst) == 0 or len(lst) == len(sample_scores), f"{key_info}: {len(lst)=}, {len(sample_scores)=}"

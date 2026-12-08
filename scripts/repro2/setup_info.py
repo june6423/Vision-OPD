@@ -1,0 +1,94 @@
+"""Write SETUP.json: code, package versions, model and data revisions with sha256, GPU memory at the start."""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from concurrent.futures import ProcessPoolExecutor
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 24), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def hf_revision(local_dir):
+    """Commit hash from the metadata that huggingface_hub writes for a local_dir download."""
+    meta_dir = os.path.join(local_dir, ".cache", "huggingface", "download")
+    revs = set()
+    if os.path.isdir(meta_dir):
+        for root, _, files in os.walk(meta_dir):
+            for name in files:
+                if name.endswith(".metadata"):
+                    with open(os.path.join(root, name)) as f:
+                        revs.add(f.readline().strip())
+    return sorted(revs)
+
+
+def files_of(directory):
+    out = []
+    for name in sorted(os.listdir(directory)):
+        p = os.path.join(directory, name)
+        if os.path.isfile(p):
+            out.append(p)
+    return out
+
+
+def cmd(args):
+    return subprocess.run(args, capture_output=True, text=True).stdout.strip()
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--out", required=True)
+    p.add_argument("--repo", required=True)
+    p.add_argument("--model", action="append", default=[], help="name=dir")
+    p.add_argument("--data-file", action="append", default=[], help="name=file")
+    p.add_argument("--data-dir", action="append", default=[], help="name=dir with HF download metadata")
+    a = p.parse_args()
+
+    import torch
+    import transformers
+    import vllm
+
+    info = {
+        "commit": cmd(["git", "-C", a.repo, "rev-parse", "HEAD"]),
+        "tracked_changes": cmd(["git", "-C", a.repo, "status", "--porcelain", "--untracked-files=no"]),
+        "image_id": os.environ.get("IMAGE_ID", "NOT_GIVEN"),
+        "versions": {"torch": torch.__version__, "transformers": transformers.__version__, "vllm": vllm.__version__},
+        "env": {k: os.environ.get(k) for k in ["PILOT", "MAX_PROMPT_LENGTH", "MAX_MODEL_LEN", "OUTPUT_ROOT"]},
+        "gpu_memory_at_start": cmd(
+            ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total", "--format=csv,noheader"]
+        ).splitlines(),
+        "models": {},
+        "data": {},
+    }
+    jobs = {}
+    with ProcessPoolExecutor(max_workers=16) as pool:
+        for spec in a.model:
+            name, d = spec.split("=", 1)
+            info["models"][name] = {"dir": d, "hf_revision": hf_revision(d), "files": {}}
+            for f in files_of(d):
+                jobs[pool.submit(sha256, f)] = ("models", name, f)
+        for spec in a.data_file:
+            name, f = spec.split("=", 1)
+            info["data"][name] = {"file": f, "realpath": os.path.realpath(f)}
+            jobs[pool.submit(sha256, f)] = ("data", name, f)
+        for spec in a.data_dir:
+            name, d = spec.split("=", 1)
+            info["data"][name] = {"dir": d, "hf_revision": hf_revision(d)}
+        for fut, (kind, name, f) in jobs.items():
+            if kind == "models":
+                info["models"][name]["files"][os.path.basename(f)] = {"bytes": os.path.getsize(f), "sha256": fut.result()}
+            else:
+                info["data"][name].update({"bytes": os.path.getsize(f), "sha256": fut.result()})
+    with open(a.out, "w") as f:
+        json.dump(info, f, indent=1)
+
+
+if __name__ == "__main__":
+    main()
