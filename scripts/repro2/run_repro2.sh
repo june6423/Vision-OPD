@@ -154,8 +154,7 @@ trap 'cleanup; kill $SAMPLER_GPU $SAMPLER 2>/dev/null || true' EXIT
 # ---------- S1 ----------
 TEST_FREQ=10
 [[ "$PILOT" == 1 ]] && TEST_FREQ=1  # pilot: in-training evaluation after each update
-VAL_BATCH_SIZE=80  # items in one batch of the in-training evaluation (decision of dt_silo2)
-[[ "$PILOT" == 1 ]] && VAL_BATCH_SIZE=40  # pilot: 2 batches of the 80 fast-set items
+VAL_BATCH_SIZE=40  # items in one batch of the in-training evaluation, pilot and full (decision of dt_silo2)
 TRAIN_ARGS=(
   "data.train_files=[\"$OUT/inputs/train.parquet\"]"
   "data.val_files=[\"$OUT/inputs/val_fast.parquet\"]"
