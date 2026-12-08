@@ -203,3 +203,14 @@ def test_shared_teacher_pixel_values_same_batch_pickle(monkeypatch):
     on2 = pickle.loads(pickle.dumps(on))
     assert_same_teacher(off, on2)
     assert n_teacher_storages(on2) == 3  # the shared tensor stays shared after the round trip
+
+
+def test_count_pixel_values_objects(monkeypatch):
+    from verl.trainer.ppo.ray_trainer import count_pixel_values_objects
+
+    order = list(range(3 * N_RESP))
+    assert count_pixel_values_objects(rollout(False, order).non_tensor_batch["multi_modal_inputs"]) == (24, 24)
+    assert count_pixel_values_objects(rollout(True, order).non_tensor_batch["multi_modal_inputs"]) == (24, 3)
+    on = pickle.loads(pickle.dumps(teacher_data(True, order, monkeypatch)))
+    assert count_pixel_values_objects(on.non_tensor_batch["teacher_multi_modal_inputs"]) == (24, 3)
+    assert count_pixel_values_objects([]) == (0, 0)

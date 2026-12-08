@@ -233,6 +233,12 @@ def share_equal_pixel_values(multi_modal_inputs_list: list) -> None:
             candidates.append(pixel_values)
 
 
+def count_pixel_values_objects(multi_modal_inputs_list) -> tuple[int, int]:
+    """Count of rows and of distinct pixel_values tensor objects (object identity, no value compare)."""
+    distinct = {id(m["pixel_values"]) for m in multi_modal_inputs_list if m is not None and "pixel_values" in m}
+    return len(multi_modal_inputs_list), len(distinct)
+
+
 def compute_advantage(
     data: DataProto,
     adv_estimator: AdvantageEstimator,
@@ -2583,6 +2589,15 @@ class RayPPOTrainer:
                             self_distillation_batch, self_distillation_metrics = self_distillation_data
                             batch = batch.union(self_distillation_batch)
                             metrics.update(self_distillation_metrics)
+                        rows, distinct = count_pixel_values_objects(batch.non_tensor_batch.get("multi_modal_inputs", []))
+                        t_rows, t_distinct = count_pixel_values_objects(
+                            batch.non_tensor_batch.get("teacher_multi_modal_inputs", [])
+                        )
+                        print(
+                            f"pixel_values objects step {self.global_steps}: rollout rows {rows} distinct {distinct}, "
+                            f"teacher rows {t_rows} distinct {t_distinct}",
+                            flush=True,
+                        )
 
                         if reward_extra_infos_dict:
                             batch.non_tensor_batch.update({k: np.array(v) for k, v in reward_extra_infos_dict.items()})
