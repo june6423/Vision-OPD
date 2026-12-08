@@ -10,6 +10,9 @@ MAX_PROMPT_LENGTH="${MAX_PROMPT_LENGTH:-8192}"
 MAX_MODEL_LEN="${MAX_MODEL_LEN:-17920}"
 EVAL_GPU_UTIL="${EVAL_GPU_UTIL:-0.85}"  # start value of each model; lowered in steps of 0.05 to 0.75 at a GPU out-of-memory stop
 EVAL_GPU_UTIL_MIN=0.75
+# options of each standalone model server (B, P, O): the multimodal processor cache is off (DIRECTIVE-VLM-VISIONOPD-REPRO-003-002)
+MODEL_SERVER_ARGS=(--max-model-len 32768 --mm-processor-cache-gb 0)
+STALL_LIMIT=1200  # seconds with no change of the watched files of an inference or judge call; then the call stops
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 
 B200_ROOT=/NHNHOME/WORKSPACE/26mss001_G0
@@ -43,11 +46,13 @@ mkdir -p "$TORCHINDUCTOR_CACHE_DIR" "$TRITON_CACHE_DIR" "$VLLM_CACHE_ROOT"
 
 mkdir -p "$OUT/logs" "$OUT/prompts"
 exec > >(tee -a "$OUT/run.log") 2>&1
+exec 3>&1  # run.log for the watchdog lines of a call whose output goes to its own log
 cd "$REPO"
 echo "start $(date -Is) commit $(git rev-parse HEAD) PILOT=$PILOT MAX_PROMPT_LENGTH=$MAX_PROMPT_LENGTH MAX_MODEL_LEN=$MAX_MODEL_LEN"
 
 [[ -f "$OUT/STAGE_TIMES.tsv" ]] || printf 'kind\tname\tseconds\n' > "$OUT/STAGE_TIMES.tsv"
 stage_time() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$OUT/STAGE_TIMES.tsv"; }
+[[ -f "$OUT/logs/watchdog.tsv" ]] || printf 'call\tseconds\tmax_seconds_without_change\toutcome\n' > "$OUT/logs/watchdog.tsv"
 
 PGIDS=()
 cleanup() {
@@ -71,6 +76,36 @@ stop_group() {
   local i
   for i in $(seq 60); do kill -0 "-$1" 2>/dev/null || return 0; sleep 2; done
   kill -9 -- "-$1" 2>/dev/null || true
+}
+
+# progress watchdog: stop the call when no watched file changes (size or time) for STALL_LIMIT seconds
+path_sig() { find "$@" -type f -printf '%p %s %T@\n' 2>/dev/null | md5sum; }
+watched() {  # name, the watched files or directories, --, the command; return 124 at a stall
+  local name=$1 paths=() pg sig last t_change max_gap=0 t0=$SECONDS rc=0
+  shift
+  while [[ "$1" != -- ]]; do paths+=("$1"); shift; done
+  shift
+  setsid "$@" 3>&- &
+  pg=$!
+  PGIDS+=("$pg")
+  last=$(path_sig "${paths[@]}"); t_change=$SECONDS
+  while kill -0 "$pg" 2>/dev/null; do
+    sleep 5
+    sig=$(path_sig "${paths[@]}")
+    if [[ "$sig" != "$last" ]]; then
+      (( SECONDS - t_change > max_gap )) && max_gap=$((SECONDS - t_change))
+      last=$sig; t_change=$SECONDS
+    elif (( SECONDS - t_change >= STALL_LIMIT )); then
+      echo "STALL: $name: no change of ${paths[*]} for $STALL_LIMIT s. The call stops." >&3
+      stop_group "$pg"; wait "$pg" 2>/dev/null || true
+      printf '%s\t%s\t%s\tSTALL\n' "$name" $((SECONDS - t0)) $((SECONDS - t_change)) >> "$OUT/logs/watchdog.tsv"
+      return 124
+    fi
+  done
+  wait "$pg" || rc=$?
+  (( SECONDS - t_change > max_gap )) && max_gap=$((SECONDS - t_change))
+  printf '%s\t%s\t%s\texit %s\n' "$name" $((SECONDS - t0)) "$max_gap" "$rc" >> "$OUT/logs/watchdog.tsv"
+  return $rc
 }
 
 # ---------- GPU check (fallback row: GPU in use), at the start, before each vLLM server start and before S3 ----------
@@ -171,7 +206,7 @@ python3 scripts/repro2/count_prompt_tokens.py --model-dir "$B_DIR" --train-parqu
 SETUP_ARGS=(--out "$OUT/SETUP.json" --repo "$REPO" --model "B=$B_DIR" --model "P=$P_DIR" --model "judge=$JUDGE_DIR"
   --data-file "train.jsonl=$OPD_SRC_DIR/train.jsonl" --data-file "train.parquet=$TRAIN_SRC"
   --data-file "run_train.parquet=$OUT/inputs/train.parquet" --data-file "run_val_fast.parquet=$OUT/inputs/val_fast.parquet"
-  --data-dir "Vision-OPD-6K=$OPD_SRC_DIR")
+  --data-dir "Vision-OPD-6K=$OPD_SRC_DIR" --model-server-args "${MODEL_SERVER_ARGS[*]}")
 for d in ZoomBench_data vstar_data HR-Bench_data yifanzhang114_MME-RealWorld-Lmms-eval yifanzhang114_MME-RealWorld-CN-Lmms-eval; do
   SETUP_ARGS+=(--data-dir "$d=$EVAL_DATA/$d")
 done
@@ -200,6 +235,12 @@ stop_judge() {
   [[ -n "$JUDGE_PG" ]] && stop_group "$JUDGE_PG"
   JUDGE_PG=""
 }
+judge_failed() {  # call name, exit code of the watched call
+  if (( $2 == 124 )); then echo "STOP: no progress of $1 for $STALL_LIMIT s. Last judge server log lines:"
+  else echo "STOP: $1 failed (exit $2). Last judge server log lines:"; fi
+  tail -20 "$OUT/logs/judge_server.log"
+  exit 14
+}
 
 # ---------- standalone evaluation (S2, S4): phase 1 inference with the model server, phase 2 judge ----------
 eval_files() {  # tag
@@ -216,7 +257,7 @@ infer_once() {  # tag model_dir gpu_util stop_first bench... ; return 0 done, 3 
   port=$(free_port)
   check_gpus "server-$tag" $GPU
   CUDA_VISIBLE_DEVICES=$GPU setsid vllm serve "$dir" --served-model-name "$tag" --host 127.0.0.1 \
-    --port "$port" --tensor-parallel-size 1 --max-model-len 32768 \
+    --port "$port" --tensor-parallel-size 1 "${MODEL_SERVER_ARGS[@]}" \
     --gpu-memory-utilization "$util" --trust-remote-code --dtype bfloat16 >> "$log" 2>&1 &
   pg=$!
   PGIDS+=("$pg")
@@ -230,8 +271,13 @@ infer_once() {  # tag model_dir gpu_util stop_first bench... ; return 0 done, 3 
     t0=$SECONDS
     for pass in 1 2; do  # pass 2 retries the records with an API error (infer.py resumes from its output file)
       rc=0
-      ( cd "$wd" && RUN_PHASES=infer BENCHMARK="$b" API_BASE="http://127.0.0.1:$port/v1/" OPENAI_MODEL_ID="$tag" \
-          MODEL_NAME="$tag" ENABLE_THINKING=False MAX_TOKENS=8192 bash run_eval.sh ) >> "$wd/logs/$b.infer.log" 2>&1 || rc=$?
+      watched "infer $tag/$b pass $pass" "$wd/logs/$b.infer.log" "$wd/model_answer/$b" -- \
+        env -C "$wd" RUN_PHASES=infer BENCHMARK="$b" API_BASE="http://127.0.0.1:$port/v1/" OPENAI_MODEL_ID="$tag" \
+          MODEL_NAME="$tag" ENABLE_THINKING=False MAX_TOKENS=8192 bash run_eval.sh >> "$wd/logs/$b.infer.log" 2>&1 || rc=$?
+      if (( rc == 124 )); then
+        echo "STOP: no progress of the inference of $tag $b for $STALL_LIMIT s. Last server log lines:"; tail -20 "$log"
+        stop_group "$pg"; return 1
+      fi
       if ! curl -sf "http://127.0.0.1:$port/v1/models" > /dev/null; then
         echo "server $tag stopped during $b"; stop_group "$pg"; if oom_in "$log"; then return 3; fi; return 1
       fi
@@ -284,9 +330,11 @@ eval_judge() {  # tag ; the judge server must be up
   for b in "${BENCHES[@]}"; do
     if [[ -f "$wd/done/$b.txt" ]]; then echo "$tag $b: judged in an earlier start, skip"; continue; fi
     t0=$SECONDS
-    ( cd "$wd" && RUN_PHASES=judge BENCHMARK="$b" API_BASE="http://127.0.0.1:1/v1/" OPENAI_MODEL_ID="$tag" \
+    : > "$wd/logs/$b.log"
+    watched "judge $tag/$b" "$wd/logs/$b.log" -- \
+      env -C "$wd" RUN_PHASES=judge BENCHMARK="$b" API_BASE="http://127.0.0.1:1/v1/" OPENAI_MODEL_ID="$tag" \
         MODEL_NAME="$tag" ENABLE_THINKING=False MAX_TOKENS=8192 JUDGE_API_BASE="http://127.0.0.1:$JUDGE_PORT/v1" \
-        JUDGE_MODEL="$JUDGE_NAME" bash run_eval.sh ) > "$wd/logs/$b.log" 2>&1
+        JUDGE_MODEL="$JUDGE_NAME" bash run_eval.sh >> "$wd/logs/$b.log" 2>&1 || judge_failed "judge $tag/$b" $?
     sed -n '/\[3\/4\]/,$p' "$wd/logs/$b.log" | grep -v 'LLM Judge:' > "$wd/done/$b.txt"
     stage_time standalone_judge "$tag/$b" $((SECONDS - t0))
     echo "$tag $b: $(grep -m1 -E 'Acc|average' "$wd/done/$b.txt")"
@@ -356,8 +404,10 @@ eval_infer O "$OUT/O"
 stage_time stage S4_infer $((SECONDS - t0))
 start_judge
 t0=$SECONDS
-python3 scripts/repro2/score_evalsteps.py --out "$OUT" --judge-api-base "http://127.0.0.1:$JUDGE_PORT/v1" \
-  --judge-model "$JUDGE_NAME"
+mkdir -p "$OUT/evalsteps"
+watched "judge evalsteps" "$OUT/evalsteps" -- \
+  python3 scripts/repro2/score_evalsteps.py --out "$OUT" --judge-api-base "http://127.0.0.1:$JUDGE_PORT/v1" \
+  --judge-model "$JUDGE_NAME" || judge_failed "judge evalsteps" $?
 stage_time stage S3_score $((SECONDS - t0))
 t0=$SECONDS
 eval_judge O

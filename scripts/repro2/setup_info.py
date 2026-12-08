@@ -50,6 +50,7 @@ def main():
     p.add_argument("--model", action="append", default=[], help="name=dir")
     p.add_argument("--data-file", action="append", default=[], help="name=file")
     p.add_argument("--data-dir", action="append", default=[], help="name=dir with HF download metadata")
+    p.add_argument("--model-server-args", default="", help="options of each standalone model server (B, P, O)")
     a = p.parse_args()
 
     import importlib.metadata as md
@@ -83,6 +84,7 @@ def main():
         "python": os.path.realpath(sys.executable),
         "requirements_differences": req_diff,
         "judge_server": cmd([os.environ.get("JUDGE_VLLM", "vllm"), "--version"]),
+        "model_server_args": a.model_server_args,
         "env": {k: os.environ.get(k) for k in ["PILOT", "MAX_PROMPT_LENGTH", "MAX_MODEL_LEN", "OUTPUT_ROOT"]},
         "gpu_memory_at_start": cmd(
             ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total", "--format=csv,noheader"]
