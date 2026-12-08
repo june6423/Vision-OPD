@@ -31,6 +31,8 @@ OUT_DIR="${OUT_DIR:-model_answer}"
 MAX_RETRIES="${MAX_RETRIES:-3}"
 PARALLEL_WORKERS="${PARALLEL_WORKERS:-256}"
 ENABLE_THINKING="${ENABLE_THINKING:-}"
+# all: [1/4] to [4/4]; infer: [1/4] and [2/4]; judge: [3/4] and [4/4] (the model server and the judge can run at different times)
+RUN_PHASES="${RUN_PHASES:-all}"
 
 JUDGE_API_BASE="${JUDGE_API_BASE:-}"
 JUDGE_API_KEY="${JUDGE_API_KEY:-}"
@@ -79,6 +81,7 @@ run_single_benchmark() {
 
   local model_tag="${MODEL_NAME}_seed${SEED}"
 
+  if [[ "${RUN_PHASES}" != "judge" ]]; then
   # [1/4] Prepare data
   echo "[1/4] Preparing data..."
   python3 prepare_data.py --benchmark "${bench}" --data_dir "${SCRIPT_DIR}"
@@ -101,6 +104,8 @@ run_single_benchmark() {
   [[ -n "${ENABLE_THINKING}" ]] && INFER_ARGS+=(--enable_thinking "${ENABLE_THINKING}")
 
   python3 infer.py "${INFER_ARGS[@]}"
+  fi
+  [[ "${RUN_PHASES}" == "infer" ]] && { echo "Done (infer phase): ${bench}"; return 0; }
 
   # [3/4] Judge
   echo "[3/4] Running judge..."

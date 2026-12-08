@@ -88,7 +88,8 @@ def assemble(a):
         if os.path.exists(path):
             with open(path) as f:
                 res["models"][tag] = json.load(f)
-    rollout_files = sorted(os.listdir(a.rollout_dir), key=lambda s: int(s.split(".")[0]))
+    rollout_files = sorted((n for n in os.listdir(a.rollout_dir) if n.endswith(".jsonl") and n[:-6].isdigit()),
+                           key=lambda s: int(s[:-6]))
     res["training_row"] = first_prompt_raw(os.path.join(a.rollout_dir, rollout_files[0]))
     res["in_training_eval_item"] = first_prompt_raw(os.path.join(a.evalsteps_raw_dir, "0.jsonl"))
     for name in ["training_row", "in_training_eval_item"]:

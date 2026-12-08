@@ -19,6 +19,12 @@ from infer import make_sample_uid  # noqa: E402
 FAST_JSON = {"vstar": "vstar.json", "zoombench": "zoombench.json", "hrbench-4k": "hr_bench_4k.json", "hrbench-8k": "hr_bench_8k.json"}
 
 
+def step_files(raw_dir):
+    """(step, file name) of each <step>.jsonl in raw_dir, ascending by step; other files (val_seconds.tsv) are not steps."""
+    names = [n for n in os.listdir(raw_dir) if n.endswith(".jsonl") and n[: -len(".jsonl")].isdigit()]
+    return sorted((int(n[: -len(".jsonl")]), n) for n in names)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True)
@@ -34,8 +40,7 @@ def main():
                 items[(bench, make_sample_uid(it, bench))] = it
 
     raw_dir = os.path.join(a.out, "evalsteps_raw")
-    for name in sorted(os.listdir(raw_dir), key=lambda s: int(s.split(".")[0])):
-        step = int(name.split(".")[0])
+    for step, name in step_files(raw_dir):
         wd = os.path.join(a.out, "evalsteps", str(step))
         if os.path.exists(os.path.join(wd, "DONE")):
             print(f"skip scored step {step}")

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from concurrent.futures import ProcessPoolExecutor
 
 
@@ -51,15 +52,37 @@ def main():
     p.add_argument("--data-dir", action="append", default=[], help="name=dir with HF download metadata")
     a = p.parse_args()
 
+    import importlib.metadata as md
+
     import torch
     import transformers
+    import verl
     import vllm
+
+    # Setup item 2: each installed version that differs from requirements.txt
+    req_diff = {}
+    with open(os.path.join(a.repo, "requirements.txt")) as f:
+        for line in f:
+            line = line.split("#")[0].strip()
+            if "==" not in line:
+                continue
+            name, want = (s.strip() for s in line.split("==", 1))
+            try:
+                have = md.version(name.split("[")[0])
+            except md.PackageNotFoundError:
+                have = None
+            if have != want:
+                req_diff[name] = {"requirements": want, "installed": have}
 
     info = {
         "commit": cmd(["git", "-C", a.repo, "rev-parse", "HEAD"]),
         "tracked_changes": cmd(["git", "-C", a.repo, "status", "--porcelain", "--untracked-files=no"]),
         "image_id": os.environ.get("IMAGE_ID", "NOT_GIVEN"),
         "versions": {"torch": torch.__version__, "transformers": transformers.__version__, "vllm": vllm.__version__},
+        "verl_path": os.path.dirname(verl.__file__),
+        "python": os.path.realpath(sys.executable),
+        "requirements_differences": req_diff,
+        "judge_server": cmd([os.environ.get("JUDGE_VLLM", "vllm"), "--version"]),
         "env": {k: os.environ.get(k) for k in ["PILOT", "MAX_PROMPT_LENGTH", "MAX_MODEL_LEN", "OUTPUT_ROOT"]},
         "gpu_memory_at_start": cmd(
             ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total", "--format=csv,noheader"]
@@ -68,7 +91,7 @@ def main():
         "data": {},
     }
     jobs = {}
-    with ProcessPoolExecutor(max_workers=16) as pool:
+    with ProcessPoolExecutor(max_workers=8) as pool:
         for spec in a.model:
             name, d = spec.split("=", 1)
             info["models"][name] = {"dir": d, "hf_revision": hf_revision(d), "files": {}}

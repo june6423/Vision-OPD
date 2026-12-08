@@ -27,7 +27,7 @@ def main():
             rel = os.path.relpath(full, a.out)
             if rel != "MANIFEST.json" and os.path.isfile(full) and not os.path.islink(full):
                 paths.append(full)
-    with ProcessPoolExecutor(max_workers=16) as pool:
+    with ProcessPoolExecutor(max_workers=8) as pool:
         digests = list(pool.map(sha256, paths, chunksize=16))
     entries = [{"path": os.path.relpath(p, a.out), "bytes": os.path.getsize(p), "sha256": d} for p, d in zip(paths, digests)]
     with open(os.path.join(a.out, "MANIFEST.json"), "w") as f:

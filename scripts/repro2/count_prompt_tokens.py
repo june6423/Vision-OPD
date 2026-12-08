@@ -48,7 +48,7 @@ def count(job):
 def summary(counts, names):
     i = max(range(len(counts)), key=lambda k: counts[k])
     return {"n": len(counts), "max": counts[i], "max_item": names[i], "over_8192": sum(c > 8192 for c in counts),
-            "over_16896": sum(c > 16896 for c in counts)}
+            "over_16896": sum(c > 16896 for c in counts), "counts": dict(zip(names, counts))}
 
 
 def main():
@@ -74,7 +74,7 @@ def main():
         for name, (jobs, names) in sets.items():
             counts = pool.map(count, jobs, chunksize=8)
             res[name] = summary(counts, names)
-            print(name, json.dumps(res[name]), flush=True)
+            print(name, json.dumps({k: v for k, v in res[name].items() if k != "counts"}), flush=True)
     with open(a.out, "w") as f:
         json.dump(res, f, indent=1)
 
