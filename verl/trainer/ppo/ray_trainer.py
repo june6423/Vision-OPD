@@ -214,6 +214,25 @@ def should_reuse_rollout_log_probs_as_old_log_probs(config, batch: DataProto) ->
     return effective_batch_size == expected_on_policy_batch_size
 
 
+def share_equal_pixel_values(multi_modal_inputs_list: list) -> None:
+    """Make the rows whose pixel_values are equal (torch.equal) hold one tensor object, in place.
+
+    No value or dtype changes. The sum only selects the candidates; torch.equal decides.
+    """
+    seen = {}
+    for inputs in multi_modal_inputs_list:
+        pixel_values = inputs.get("pixel_values") if inputs is not None else None
+        if pixel_values is None:
+            continue
+        candidates = seen.setdefault((tuple(pixel_values.shape), pixel_values.dtype, pixel_values.sum().item()), [])
+        for earlier in candidates:
+            if torch.equal(earlier, pixel_values):
+                inputs["pixel_values"] = earlier
+                break
+        else:
+            candidates.append(pixel_values)
+
+
 def compute_advantage(
     data: DataProto,
     adv_estimator: AdvantageEstimator,
@@ -1363,6 +1382,8 @@ class RayPPOTrainer:
                 teacher_position_ids_list.append(teacher_position_ids)
                 teacher_response_start_idx_list.append(teacher_response_start_idx)
                 teacher_multi_modal_inputs_list.append(teacher_multi_modal_inputs)
+            # the rows of one prompt have equal teacher pixel_values: keep one tensor object for them
+            share_equal_pixel_values(teacher_multi_modal_inputs_list)
 
             teacher_input_ids = torch.nn.utils.rnn.pad_sequence(
                 teacher_input_ids_list,

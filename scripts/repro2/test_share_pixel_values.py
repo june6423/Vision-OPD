@@ -116,3 +116,90 @@ def test_shared_pixel_values_mixed_order_pickle_reorder():
 
 def test_sharing_is_off_outside_a_call():
     assert AgentLoopWorker._shared_pixel_values is None
+
+
+# ---------- teacher_multi_modal_inputs of RayPPOTrainer._maybe_build_self_distillation_batch ----------
+
+
+def teacher_batch(order):
+    """Batch of 3 prompts x 8 responses in the given row order (rows of one prompt need not be adjacent)."""
+    images = prompt_images()
+    gen = torch.Generator().manual_seed(3)
+    n = len(order)
+    raw_prompt = np.empty(n, dtype=object)
+    bbox_images = np.empty(n, dtype=object)
+    for row, r in enumerate(order):
+        raw_prompt[row] = [{"role": "user", "content": f"prompt {r // N_RESP}"}]
+        bbox_images[row] = [images[r // N_RESP]]
+    return DataProto.from_dict(
+        tensors={
+            "input_ids": torch.randint(0, 1000, (n, 12), generator=gen),
+            "responses": torch.randint(0, 1000, (n, 8), generator=gen),
+            "response_mask": torch.ones(n, 8, dtype=torch.long),
+        },
+        non_tensors={"raw_prompt": raw_prompt, "bbox_images": bbox_images},
+    )
+
+
+def make_trainer():
+    from omegaconf import OmegaConf
+
+    import verl.trainer.ppo.ray_trainer as rt
+
+    t = rt.RayPPOTrainer.__new__(rt.RayPPOTrainer)
+    t.config = OmegaConf.create(
+        {"actor_rollout_ref": {"actor": {
+            "policy_loss": {"loss_mode": "vopd"},
+            "self_distillation": {"teacher_always_on": True, "teacher_image_key": "bbox_images",
+                                  "max_reprompt_len": 64},
+        }}}
+    )
+    t.tokenizer = type("Tok", (), {"pad_token_id": 0})()
+    image_processor = StubProcessor().image_processor
+    t._raise_if_response_contains_visual_special_tokens = lambda *a: None
+    t._prepare_teacher_messages = lambda raw, imgs, teacher_prompt_messages=None: imgs
+
+    def build_inputs(messages, responses, response_mask, max_prompt_len):  # stub of the prompt part, real images
+        mmi = dict(image_processor(images=messages, return_tensors="pt"))
+        prompt = torch.zeros(4, dtype=torch.long)
+        return (torch.cat([prompt, responses]), torch.cat([torch.ones(4, dtype=torch.long), response_mask]),
+                torch.arange(4 + responses.shape[0]), torch.tensor(4), mmi)
+
+    t._build_teacher_prompt_inputs = build_inputs
+    return t, rt
+
+
+def teacher_data(share, order, monkeypatch):
+    t, rt = make_trainer()
+    if not share:  # sharing off: the share function does nothing
+        monkeypatch.setattr(rt, "share_equal_pixel_values", lambda lst: None, raising=False)
+    data, _ = t._maybe_build_self_distillation_batch(teacher_batch(order), torch.zeros(len(order), 8))
+    monkeypatch.undo()
+    return data
+
+
+def assert_same_teacher(a: DataProto, b: DataProto):
+    for k in a.batch.keys():
+        assert a.batch[k].dtype == b.batch[k].dtype and torch.equal(a.batch[k], b.batch[k]), k
+    xs, ys = a.non_tensor_batch["teacher_multi_modal_inputs"], b.non_tensor_batch["teacher_multi_modal_inputs"]
+    assert len(xs) == len(ys)
+    for x, y in zip(xs, ys, strict=True):
+        assert sorted(x.keys()) == sorted(y.keys())
+        for k in x:
+            assert x[k].dtype == y[k].dtype and x[k].shape == y[k].shape and torch.equal(x[k], y[k]), k
+
+
+def n_teacher_storages(d: DataProto):
+    return len({m["pixel_values"].untyped_storage().data_ptr() for m in d.non_tensor_batch["teacher_multi_modal_inputs"]})
+
+
+def test_shared_teacher_pixel_values_same_batch_pickle(monkeypatch):
+    order = list(np.random.default_rng(4).permutation(3 * N_RESP))  # rows mixed, as after _balance_batch
+    off, on = teacher_data(False, order, monkeypatch), teacher_data(True, order, monkeypatch)
+    assert_same_teacher(off, on)
+    assert n_teacher_storages(off) == 3 * N_RESP
+    assert n_teacher_storages(on) == 3
+    assert on.non_tensor_batch["teacher_multi_modal_inputs"][0]["pixel_values"].dtype == torch.float32
+    on2 = pickle.loads(pickle.dumps(on))
+    assert_same_teacher(off, on2)
+    assert n_teacher_storages(on2) == 3  # the shared tensor stays shared after the round trip
