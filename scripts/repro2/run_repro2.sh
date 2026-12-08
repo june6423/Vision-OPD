@@ -162,6 +162,9 @@ TRAIN_ARGS=(
   "actor_rollout_ref.model.path=$B_DIR"
   "critic.model.path=$B_DIR"
   trainer.n_gpus_per_node=1
+  actor_rollout_ref.actor.fsdp_config.param_offload=False  # fallback row: the job stops at the host memory limit
+  actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
+  actor_rollout_ref.rollout.gpu_memory_utilization=0.25  # fallback row: out of GPU memory in the training (decision of dt_silo2)
   "trainer.default_local_dir=$OUT/checkpoints"
   "trainer.rollout_data_dir=$OUT/rollouts"
   "trainer.validation_data_dir=$OUT/evalsteps_raw"
@@ -361,8 +364,8 @@ train_once() {
   python3 scripts/repro2/watch_training.py --pgid "$pg" --out "$OUT" --expected 768 &
   local watcher=$!
   wait "$pg" || rc=$?
+  stop_group "$pg"  # also a process that stays in the group after the main process ends; the watcher then ends
   wait "$watcher" || true
-  stop_group "$pg"
   return $rc
 }
 S3_FILES=(rollouts evalsteps_raw checkpoints hydra tensorboard UPDATE_NORMS.tsv train_metrics.jsonl train.log)
