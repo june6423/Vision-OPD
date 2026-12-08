@@ -517,6 +517,29 @@ class RayPPOTrainer:
 
         print(f"Dumped generations to {filename}")
 
+    def _engine_dump_fields(self, batch: DataProto) -> dict[str, list]:
+        """Per-row fields for the generation dump: prompt row index, engine id count, finish reason.
+
+        The first row also gets its prompt decoded with special tokens (runs of one token collapsed).
+        """
+        n = len(batch)
+        ntb = batch.non_tensor_batch
+        extra_infos = ntb.get("extra_info", [None] * n)
+        fields = {
+            "row_index": [(e or {}).get("row_index") if isinstance(e, dict) else None for e in extra_infos],
+            "item": [(e or {}).get("item") if isinstance(e, dict) else None for e in extra_infos],
+            "num_generated_ids": [None if v is None else int(v) for v in ntb.get("num_generated_ids", [None] * n)],
+            "finish_reason": list(ntb.get("finish_reason", [None] * n)),
+            "prompt_raw": [None] * n,
+        }
+        if n > 0:
+            ids = [t for t in batch.batch["prompts"][0].tolist() if t != self.tokenizer.pad_token_id]
+            text = self.tokenizer.decode(ids, skip_special_tokens=False)
+            fields["prompt_raw"][0] = re.sub(
+                r"((<\|[a-z_]+\|>))\1+", lambda m: f"{m.group(2)}x{len(m.group(0)) // len(m.group(2))}", text
+            )
+        return fields
+
     def _log_rollout_data(
         self, batch: DataProto, reward_extra_infos_dict: dict, timing_raw: dict, rollout_data_dir: str
     ):
@@ -535,6 +558,7 @@ class RayPPOTrainer:
             sample_gts = [item.non_tensor_batch.get("reward_model", {}).get("ground_truth", None) for item in batch]
 
             reward_extra_infos_to_dump = reward_extra_infos_dict.copy()
+            reward_extra_infos_to_dump.update(self._engine_dump_fields(batch))
             if "request_id" in batch.non_tensor_batch:
                 reward_extra_infos_dict.setdefault(
                     "request_id",
@@ -1541,6 +1565,7 @@ class RayPPOTrainer:
         sample_scores = []
         sample_turns = []
         sample_uids = []
+        engine_dump_fields: dict[str, list] = defaultdict(list)
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -1606,6 +1631,8 @@ class RayPPOTrainer:
             input_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in input_ids]
             sample_inputs.extend(input_texts)
             sample_uids.extend(test_batch.non_tensor_batch["uid"])
+            for key, values in self._engine_dump_fields(test_batch).items():
+                engine_dump_fields[key].extend(values)
 
             # evaluate using reward_function
             result = self._compute_or_extract_reward(test_batch, reward_fn=self.val_reward_fn, return_dict=True)
@@ -1639,7 +1666,7 @@ class RayPPOTrainer:
                 outputs=sample_outputs,
                 gts=sample_gts,
                 scores=sample_scores,
-                reward_extra_infos_dict=reward_extra_infos_dict,
+                reward_extra_infos_dict={**reward_extra_infos_dict, **engine_dump_fields},
                 dump_path=val_data_dir,
             )
 

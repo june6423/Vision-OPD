@@ -64,6 +64,7 @@ class SingleTurnAgentLoop(AgentLoopBase):
             )
         response_mask = [1] * len(output.token_ids)
         response_length = self._get_response_length()
+        engine_fields = {"finish_reason": output.finish_reason, "num_generated_ids": len(output.token_ids)}
 
         output = AgentLoopOutput(
             prompt_ids=prompt_ids,
@@ -79,4 +80,5 @@ class SingleTurnAgentLoop(AgentLoopBase):
             num_turns=2,
             metrics=metrics,
         )
+        output.extra_fields.update(engine_fields)
         return output

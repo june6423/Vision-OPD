@@ -39,6 +39,8 @@ class TokenOutput(BaseModel):
     """routed experts of response token ids"""
     stop_reason: Optional[str] = None
     """stop reason: 'completed', 'aborted', or None for unknown"""
+    finish_reason: Optional[str] = None
+    """finish reason of the engine, e.g. 'stop' or 'length', or None for unknown"""
 
 
 class RolloutMode(Enum):

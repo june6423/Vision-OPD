@@ -134,7 +134,7 @@ def judge_via_api(prompts, api_base, api_key, judge_model, judge_max_tokens, par
 
     def call_one(idx, prompt):
         client = get_client()
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 resp = client.chat.completions.create(
                     model=judge_model,
@@ -144,17 +144,20 @@ def judge_via_api(prompts, api_base, api_key, judge_model, judge_max_tokens, par
                 )
                 return idx, (resp.choices[0].message.content or "").strip()
             except Exception:
-                if attempt < 2:
+                if attempt < 3:
                     time.sleep(1.0)
+        failed_indices.append(idx)
         return idx, "No"
 
+    failed_indices = []
     with ThreadPoolExecutor(max_workers=parallel_workers) as executor:
         futures = [executor.submit(call_one, i, p) for i, p in enumerate(prompts)]
         for future in tqdm(as_completed(futures), total=len(futures), desc="LLM Judge"):
             idx, text = future.result()
             results[idx] = text
 
-    return results
+    print(f"LLM judge errors (default 'No' kept): {len(failed_indices)}")
+    return results, set(failed_indices)
 
 
 def judge_via_vllm(prompts, judge_model_path, judge_max_tokens):
@@ -272,16 +275,16 @@ def main():
         print(f"Calling LLM judge for {len(prompt_lists)} remaining cases...")
         if args.api_base:
             judge_model_name = args.judge_model or "default"
-            results = judge_via_api(
+            results, failed = judge_via_api(
                 prompt_lists, args.api_base, args.api_key, judge_model_name, args.judge_max_tokens
             )
         else:
-            results = judge_via_vllm(prompt_lists, args.judge_model_path, args.judge_max_tokens)
+            results, failed = judge_via_vllm(prompt_lists, args.judge_model_path, args.judge_max_tokens), set()
 
         for idx_in_llm, response_text in enumerate(results):
             original_idx = to_llm_indices[idx_in_llm]
             data_list[original_idx]["judge"] = response_text
-            data_list[original_idx]["judge_source"] = "llm"
+            data_list[original_idx]["judge_source"] = "llm_error_default" if idx_in_llm in failed else "llm"
 
     print(f"Total: {len(data_list)}, LLM used: {len(prompt_lists)}")
 

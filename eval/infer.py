@@ -210,6 +210,8 @@ def main():
         ]
         model_answer = ""
         raw_model_answer = ""
+        finish_reason = None
+        completion_tokens = None
         client = get_client()
         for attempt in range(1, args.max_retries + 1):
             try:
@@ -227,6 +229,8 @@ def main():
                 )
                 raw_model_answer = (resp.choices[0].message.content or "").strip()
                 model_answer = raw_model_answer
+                finish_reason = resp.choices[0].finish_reason
+                completion_tokens = resp.usage.completion_tokens if resp.usage is not None else None
                 break
             except Exception as e:
                 if attempt == args.max_retries:
@@ -237,6 +241,8 @@ def main():
         record = dict(item)
         record["sample_uid"] = sample_uid
         record["model_answer"] = model_answer
+        record["finish_reason"] = finish_reason
+        record["completion_tokens"] = completion_tokens
         return record
 
     start = time.time()

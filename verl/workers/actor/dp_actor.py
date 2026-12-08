@@ -81,6 +81,8 @@ class DataParallelPPOActor(BasePPOActor):
         self.actor_module = actor_module
         self.actor_optimizer = actor_optimizer
         self.teacher_module: Optional[nn.Module] = None
+        self.update_norms_path = os.environ.get("UPDATE_NORMS_PATH") if actor_optimizer is not None else None
+        self.update_norm_step = 0
         role = "Ref" if actor_optimizer is None else "Actor"
 
         self.use_remove_padding = self.config.get("use_remove_padding", False)
@@ -748,12 +750,58 @@ class DataParallelPPOActor(BasePPOActor):
             self.actor_optimizer.zero_grad()
             return grad_norm
 
+        before = self._snapshot_flat_params() if self.update_norms_path else None
         if self.scaler is not None:
             self.scaler.step(self.actor_optimizer)
             self.scaler.update()
         else:
             self.actor_optimizer.step()
+        if before is not None:
+            self._write_update_norms(before)
         return grad_norm
+
+    def _flat_params(self):
+        """(module prefix, FlatParameter) of each FSDP1 unit of the actor."""
+        out = []
+        for prefix, module in self.actor_module.named_modules():
+            if isinstance(module, FSDP) and module._handle is not None:
+                out.append((prefix, module._handle.flat_param))
+        return out
+
+    def _snapshot_flat_params(self):
+        return [fp.detach().to("cpu", dtype=torch.float32, copy=True) for _, fp in self._flat_params()]
+
+    def _write_update_norms(self, before):
+        """Frobenius norm of (weights after the step - weights before), total and for each 2-D parameter."""
+        names, ndims, squares = [], [], []
+        for (prefix, fp), old in zip(self._flat_params(), before, strict=True):
+            if not fp.requires_grad:
+                continue
+            delta = fp.detach().float() - old.to(fp.device)
+            for fqn, shape, info in zip(fp._fqns, fp._shapes, fp._shard_param_infos, strict=True):
+                name = f"{prefix}.{fqn}" if prefix else fqn
+                names.append(name.replace("_fsdp_wrapped_module.", "").replace("_checkpoint_wrapped_module.", ""))
+                ndims.append(len(shape))
+                if info.in_shard:
+                    seg = delta[info.offset_in_shard : info.offset_in_shard + info.numel_in_shard]
+                    squares.append(seg.double().pow(2).sum())
+                else:
+                    squares.append(torch.zeros((), dtype=torch.float64, device=delta.device))
+            del delta
+        squares = torch.stack(squares)
+        torch.distributed.all_reduce(squares)
+        squares = squares.cpu()
+        self.update_norm_step += 1
+        self.last_update_norm = float(squares.sum().sqrt())
+        if torch.distributed.get_rank() == 0:
+            new_file = not os.path.exists(self.update_norms_path)
+            with open(self.update_norms_path, "a") as f:
+                if new_file:
+                    f.write("step\tmatrix\tnorm\n")
+                f.write(f"{self.update_norm_step}\tALL\t{self.last_update_norm:.9e}\n")
+                for name, ndim, sq in zip(names, ndims, squares.tolist(), strict=True):
+                    if ndim == 2:
+                        f.write(f"{self.update_norm_step}\t{name}\t{sq ** 0.5:.9e}\n")
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def compute_log_prob(self, data: DataProto, calculate_entropy: bool = False) -> dict[str, torch.Tensor]:
@@ -1190,6 +1238,8 @@ class DataParallelPPOActor(BasePPOActor):
                 if torch.isfinite(grad_norm).item():
                     did_update = True
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
+                if self.update_norms_path and torch.isfinite(grad_norm).item():
+                    mini_batch_metrics["actor/update_norm"] = self.last_update_norm
                 if self_distillation_enabled:
                     stage_wall_time_totals["timing_s/update_actor/optimizer_step"] += optimizer_step_time
                 append_to_dict(metrics, mini_batch_metrics)
