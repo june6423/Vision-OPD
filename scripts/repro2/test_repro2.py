@@ -120,3 +120,17 @@ def test_answer_errors(tmp_path):
             {"sample_uid": "c", "model_answer": ""}]
     f.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert mod.count_errors(str(f)) == 2
+
+
+def test_proc_mem_sample(tmp_path):
+    """proc_mem.sample writes one row for each process at or above the RSS limit, with its command."""
+    mod = load("proc_mem", os.path.join(HERE, "proc_mem.py"))
+    procs = {"101": (900000, b"ray::WorkerDict.actor_rollout_update_actor\0"), "102": (1000, b"sleep\x0010\0")}
+    for pid, (rss, cmd) in procs.items():
+        (tmp_path / pid).mkdir()
+        (tmp_path / pid / "status").write_text(
+            f"Name:\tx\nPPid:\t7\nVmRSS:\t{rss} kB\nRssAnon:\t{rss - 300} kB\nRssFile:\t100 kB\nRssShmem:\t200 kB\n")
+        (tmp_path / pid / "cmdline").write_bytes(cmd)
+    (tmp_path / "self").mkdir()
+    rows = mod.sample(str(tmp_path), 512 * 1024, 5)
+    assert rows == ["5, 101, 7, 899700, 100, 200, ray::WorkerDict.actor_rollout_update_actor\n"]

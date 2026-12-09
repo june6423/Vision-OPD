@@ -141,7 +141,7 @@ check_disk
     sleep 5
   done ) >> "$OUT/logs/gpu_mem.csv" &
 SAMPLER_GPU=$!
-# host memory of the container cgroup (limit 150 GiB): epoch, memory.current bytes, anon bytes, shmem bytes
+# host memory of the container cgroup (limit 200 GiB, /dev/shm 50 GiB): epoch, memory.current bytes, anon bytes, shmem bytes
 CG_DIR=/sys/fs/cgroup$(sed -n 's#^0::\(/system.slice/docker-[^/]*\.scope\).*#\1#p' /proc/self/cgroup)
 ( while [[ -f "$CG_DIR/memory.current" ]]; do
     printf '%s, %s, %s, %s\n' "$(date +%s)" "$(cat "$CG_DIR/memory.current")" \
@@ -149,7 +149,10 @@ CG_DIR=/sys/fs/cgroup$(sed -n 's#^0::\(/system.slice/docker-[^/]*\.scope\).*#\1#
     sleep 5
   done ) >> "$OUT/logs/host_mem.csv" &
 SAMPLER=$!
-trap 'cleanup; kill $SAMPLER_GPU $SAMPLER 2>/dev/null || true' EXIT
+# memory of each process with RSS >= 512 MiB: epoch, pid, ppid, RssAnon kB, RssFile kB, RssShmem kB, command
+python3 scripts/repro2/proc_mem.py --out "$OUT/logs/proc_mem.csv" &
+SAMPLER_PROC=$!
+trap 'cleanup; kill $SAMPLER_GPU $SAMPLER $SAMPLER_PROC 2>/dev/null || true' EXIT
 
 # ---------- S1 ----------
 TEST_FREQ=10
@@ -428,6 +431,6 @@ python3 scripts/repro2/prompts.py assemble --prompt-dir "$OUT/prompts" --rollout
   --evalsteps-raw-dir "$OUT/evalsteps_raw" --out "$OUT/PROMPTS.json"
 python3 scripts/repro2/tables.py --out "$OUT" --base-dir "$B_DIR" --p-dir "$P_DIR" --o-dir "$OUT/O"
 stage_time stage S5_tables $((SECONDS - t0))
-kill "$SAMPLER_GPU" "$SAMPLER" 2>/dev/null || true
+kill "$SAMPLER_GPU" "$SAMPLER" "$SAMPLER_PROC" 2>/dev/null || true
 python3 scripts/repro2/manifest.py --out "$OUT"
 echo "end $(date -Is)"
