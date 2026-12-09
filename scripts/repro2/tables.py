@@ -299,8 +299,16 @@ def table_w(out, metrics):
              "step_seconds": metrics.get(s, {}).get("timing_s/step", float("nan"))} for s in steps if s > 0]
 
 
+def canonical_key(k):
+    """One name form for the saved directories: B and O use model.language_model.* and model.visual.*,
+    P uses language_model.model.* and visual.*. Dropping the component "model" gives one form for both."""
+    return ".".join(p for p in k.split(".") if p != "model")
+
+
 def model_norms(base_dir, other_dirs):
-    """Frobenius norm of (other - base) for all parameters together and for each 2-D matrix."""
+    """Frobenius norm of (other - base) for all parameters together and for each 2-D matrix.
+    The keys are paired by canonical_key. All pairs use the keys that every directory has.
+    A key outside this set must be lm_head.weight or mtp.*, and paired keys must have equal shapes."""
     import torch
     from safetensors import safe_open
 
@@ -309,25 +317,34 @@ def model_norms(base_dir, other_dirs):
         for f in sorted(glob.glob(os.path.join(d, "*.safetensors"))):
             with safe_open(f, "pt") as h:
                 for k in h.keys():
-                    idx[k] = f
+                    c = canonical_key(k)
+                    if c in idx:
+                        raise SystemExit(f"model_norms: keys {idx[c][0]} and {k} of {d} have one canonical name {c}")
+                    idx[c] = (k, f)
         return idx
 
     base = index(base_dir)
+    others = {name: index(d) for name, d in other_dirs.items()}
+    common = set(base).intersection(*others.values())
     rows, totals = [], {}
-    for name, d in other_dirs.items():
-        other = index(d)
-        sq_total, unmatched = 0.0, sorted(set(base) ^ set(other))
-        for k in sorted(set(base) & set(other)):
-            with safe_open(base[k], "pt") as hb, safe_open(other[k], "pt") as ho:
-                tb, to = hb.get_tensor(k).float(), ho.get_tensor(k).float()
+    for name, other in others.items():
+        unmatched = sorted(m[c][0] for m in (base, other) for c in set(m) - common)
+        bad = [k for k in unmatched if k != "lm_head.weight" and not k.startswith("mtp.")]
+        if bad:
+            raise SystemExit(f"model_norms: {name}-B has unmatched keys other than lm_head.weight and mtp.*: {bad}")
+        sq_total = 0.0
+        for c in sorted(common):
+            (kb, fb), (ko, fo) = base[c], other[c]
+            with safe_open(fb, "pt") as hb, safe_open(fo, "pt") as ho:
+                tb, to = hb.get_tensor(kb).float(), ho.get_tensor(ko).float()
             if tb.shape != to.shape:
-                unmatched.append(k)
-                continue
+                raise SystemExit(f"model_norms: {name}-B shape differs for {kb} {tuple(tb.shape)} and {ko} {tuple(to.shape)}")
             sq = float(torch.sum((to - tb).double() ** 2))
             sq_total += sq
             if tb.dim() == 2:
-                rows.append({"pair": f"{name}-B", "matrix": k, "norm": math.sqrt(sq)})
-        totals[f"{name}-B"] = {"norm_all": math.sqrt(sq_total), "unmatched": unmatched}
+                rows.append({"pair": f"{name}-B", "matrix": kb, "norm": math.sqrt(sq)})
+        totals[f"{name}-B"] = {"norm_all": math.sqrt(sq_total), "matched": len(common),
+                               "unmatched_count": len(unmatched), "unmatched": unmatched}
     return rows, totals
 
 

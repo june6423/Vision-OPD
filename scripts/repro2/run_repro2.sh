@@ -204,6 +204,9 @@ if [[ ! -f "$TRAIN_SRC" ]]; then
   for f in train.jsonl images teacher_images; do ln -sfn "$OPD_SRC_DIR/$f" "$TRAIN_DATA_DIR/$f"; done
   python3 scripts/prepare_data.py --data-dir "$TRAIN_DATA_DIR" --skip-download
 fi
+# Pilot item 7: train.parquet equals a new output of scripts/prepare_data.py (row count and sha256 of each row)
+python3 scripts/repro2/check_prepare_data.py --repo "$REPO" --run-parquet "$TRAIN_SRC" --run-data-dir "$TRAIN_DATA_DIR" \
+  --jsonl "$OPD_SRC_DIR/train.jsonl" --tmp-dir "$OUT/tmp_prepare_data" --out "$OUT/PREPARE_DATA_CHECK.json"
 stage_time stage S0 $((SECONDS - t0))
 
 t0=$SECONDS
@@ -214,7 +217,7 @@ python3 scripts/repro2/count_prompt_tokens.py --model-dir "$B_DIR" --train-parqu
 SETUP_ARGS=(--out "$OUT/SETUP.json" --repo "$REPO" --model "B=$B_DIR" --model "P=$P_DIR" --model "judge=$JUDGE_DIR"
   --data-file "train.jsonl=$OPD_SRC_DIR/train.jsonl" --data-file "train.parquet=$TRAIN_SRC"
   --data-file "run_train.parquet=$OUT/inputs/train.parquet" --data-file "run_val_fast.parquet=$OUT/inputs/val_fast.parquet"
-  --data-dir "Vision-OPD-6K=$OPD_SRC_DIR" --model-server-args "${MODEL_SERVER_ARGS[*]}")
+  --data-dir "Vision-OPD-6K=$OPD_SRC_DIR" --model-server-args "${MODEL_SERVER_ARGS[*]}" --cgroup-dir "$CG_DIR")
 for d in ZoomBench_data vstar_data HR-Bench_data yifanzhang114_MME-RealWorld-Lmms-eval yifanzhang114_MME-RealWorld-CN-Lmms-eval; do
   SETUP_ARGS+=(--data-dir "$d=$EVAL_DATA/$d")
 done
