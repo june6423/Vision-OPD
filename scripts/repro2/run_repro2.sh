@@ -20,6 +20,7 @@ S2ROOT=$B200_ROOT/harness-vad-s2
 VAD_ENV=$B200_ROOT/harness/envs/vad
 JUDGE_ENV=$B200_ROOT/harness/envs/judge
 B_DIR=$B200_ROOT/harness/data/models/Qwen3.5-4B
+B_EVAL_DIR="${B_EVAL_DIR:-$B_DIR}"  # model directory of the standalone evaluation of B (DIRECTIVE-VLM-VISIONOPD-REPRO-003-008)
 P_DIR=$S2ROOT/models/Vision-OPD-4B
 P_REPO=yuanqianhao/Vision-OPD-4B
 P_REVISION=3490b79d6960436b37c33f9f36ce5dcdebbb6417
@@ -353,8 +354,8 @@ eval_judge() {  # tag ; the judge server must be up
 }
 
 t0=$SECONDS
-if [[ "$PILOT" == 1 ]]; then eval_infer B "$B_DIR" 1; fi
-eval_infer B "$B_DIR"
+if [[ "$PILOT" == 1 ]]; then eval_infer B "$B_EVAL_DIR" 1; fi
+eval_infer B "$B_EVAL_DIR"
 eval_infer P "$P_DIR"
 start_judge
 eval_judge B
