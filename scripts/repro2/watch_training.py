@@ -38,21 +38,40 @@ def short_step(rollout_dir, expected):
     return None
 
 
+def pixel_values_mismatch(check_path):
+    """A record of PIXEL_VALUES_CHECK.json with fewer rows equal at the forward than rows."""
+    if not os.path.exists(check_path):
+        return None
+    try:
+        with open(check_path) as f:
+            records = json.load(f)
+    except json.JSONDecodeError:  # the trainer may be writing the file
+        return None
+    for r in records:
+        if r["rows_equal_at_forward"] < r["rows"]:
+            return f"PIXEL_VALUES_CHECK update {r['update']} {r['kind']}: {r['rows_equal_at_forward']} of {r['rows']} rows equal"
+    return None
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--pgid", type=int, required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--expected", type=int, default=768)
     p.add_argument("--interval", type=int, default=30)
+    p.add_argument("--stop-on-pixel-values-mismatch", action="store_true")
     a = p.parse_args()
     metrics = os.path.join(a.out, "train_metrics.jsonl")
     rollouts = os.path.join(a.out, "rollouts")
+    check = os.path.join(a.out, "PIXEL_VALUES_CHECK.json")
     while True:
         try:
             os.killpg(a.pgid, 0)
         except ProcessLookupError:
             return
         reason = bad_loss(metrics) or short_step(rollouts, a.expected)
+        if not reason and a.stop_on_pixel_values_mismatch:
+            reason = pixel_values_mismatch(check)
         if reason:
             with open(os.path.join(a.out, "WATCH_STOP.txt"), "w") as f:
                 f.write(reason + "\n")

@@ -363,14 +363,17 @@ train_once() {
     TENSORBOARD_DIR="$OUT/tensorboard" bash scripts/run_vision_opd.sh "${TRAIN_ARGS[@]}" > "$OUT/train.log" 2>&1 &
   local pg=$! rc=0
   PGIDS+=("$pg")
-  python3 scripts/repro2/watch_training.py --pgid "$pg" --out "$OUT" --expected 768 &
+  local pv_stop=(--stop-on-pixel-values-mismatch)  # full run: stop at a PIXEL_VALUES_CHECK mismatch
+  [[ "$PILOT" == 1 ]] && pv_stop=()  # pilot: report the record, do not stop
+  python3 scripts/repro2/watch_training.py --pgid "$pg" --out "$OUT" --expected 768 ${pv_stop[@]+"${pv_stop[@]}"} &
   local watcher=$!
   wait "$pg" || rc=$?
   stop_group "$pg"  # also a process that stays in the group after the main process ends; the watcher then ends
   wait "$watcher" || true
   return $rc
 }
-S3_FILES=(rollouts evalsteps_raw checkpoints hydra tensorboard UPDATE_NORMS.tsv train_metrics.jsonl train.log)
+S3_FILES=(rollouts evalsteps_raw checkpoints hydra tensorboard UPDATE_NORMS.tsv train_metrics.jsonl train.log
+  PIXEL_VALUES_CHECK.json)
 
 t0=$SECONDS
 if [[ -f "$OUT/S3_DONE" ]]; then

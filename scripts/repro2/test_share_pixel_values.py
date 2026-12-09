@@ -65,6 +65,7 @@ def rollout(share, order):
     for r in order:
         p = r // N_RESP
         mm_out = type("O", (), {"multi_modal_data": {"images": [images[p]]}})()
+        mm_out.extra_fields = {}
         mmi = w._compute_multi_modal_inputs(mm_out, ids[r])
         outs.append(
             _InternalAgentLoopOutput(
@@ -72,6 +73,7 @@ def rollout(share, order):
                 position_ids=torch.arange(12).unsqueeze(0), response_mask=torch.ones(1, 8, dtype=torch.long),
                 attention_mask=torch.ones(1, 12, dtype=torch.long), multi_modal_inputs=mmi,
                 multi_modal_data={"images": [images[p]]}, num_turns=2, metrics=AgentLoopMetrics(),
+                extra_fields=mm_out.extra_fields,
             )
         )
     return w._postprocess(outs)
@@ -214,3 +216,97 @@ def test_count_pixel_values_objects(monkeypatch):
     on = pickle.loads(pickle.dumps(teacher_data(True, order, monkeypatch)))
     assert count_pixel_values_objects(on.non_tensor_batch["teacher_multi_modal_inputs"]) == (24, 3)
     assert count_pixel_values_objects([]) == (0, 0)
+
+
+# ---------- PIXEL_VALUES_CHECK.json: digest before the share and at the forward ----------
+
+
+def test_tensor_digest():
+    from verl.utils.pixel_values_check import row_digests, tensor_digest
+
+    a = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+    assert tensor_digest(a) == tensor_digest(a.clone())
+    b = a.clone()
+    b[2, 3] = 0.5
+    assert tensor_digest(a) != tensor_digest(b)
+    assert tensor_digest(a) != tensor_digest(a.to(torch.float64))
+    assert tensor_digest(a) != tensor_digest(a.reshape(4, 3))
+    assert row_digests(torch.cat([a, b]), [3, 3]) == [tensor_digest(a), tensor_digest(b)]
+
+
+def forward_check(kind, mmi_list, digests):
+    """Run the forward-side check of DataParallelPPOActor on one micro-batch; return (rows equal, seconds)."""
+    from verl.utils.model import extract_multi_modal_inputs
+    from verl.workers.actor.dp_actor import DataParallelPPOActor
+
+    actor = DataParallelPPOActor.__new__(DataParallelPPOActor)
+    actor._pixel_values_check = {"actor": [0, 0.0], "teacher": [0, 0.0]}
+    micro_batch = {"multi_modal_inputs": mmi_list, "pixel_values_digest": digests}
+    if kind == "teacher":
+        micro_batch["pixel_values_check_kind"] = "teacher"
+    actor._check_pixel_values_at_forward(micro_batch, extract_multi_modal_inputs(micro_batch["multi_modal_inputs"]))
+    return actor._pixel_values_check[kind]
+
+
+def test_pixel_values_check_actor_and_teacher(monkeypatch):
+    order = list(np.random.default_rng(5).permutation(3 * N_RESP))
+    off = rollout(False, order)
+    on = pickle.loads(pickle.dumps(rollout(True, order)))
+    # digest before the share: the same in both runs, one per row
+    assert list(off.non_tensor_batch["pixel_values_digest"]) == list(on.non_tensor_batch["pixel_values_digest"])
+    assert len(set(on.non_tensor_batch["pixel_values_digest"])) == 3
+    idx = torch.tensor(list(np.random.default_rng(6).permutation(len(on))))
+    on.reorder(idx)  # as _balance_batch
+    mb = on[:10]  # one micro-batch
+    assert forward_check("actor", list(mb.non_tensor_batch["multi_modal_inputs"]),
+                         mb.non_tensor_batch["pixel_values_digest"])[0] == 10
+    rows = list(on.non_tensor_batch["multi_modal_inputs"])
+    assert forward_check("actor", rows, on.non_tensor_batch["pixel_values_digest"])[0] == 24
+    # a changed value of one shared tensor changes 8 rows
+    rows[0]["pixel_values"][0, 0] += 1.0
+    assert forward_check("actor", rows, on.non_tensor_batch["pixel_values_digest"])[0] == 16
+
+    t_on = pickle.loads(pickle.dumps(teacher_data(True, order, monkeypatch)))
+    t_off = teacher_data(False, order, monkeypatch)
+    assert list(t_on.non_tensor_batch["teacher_pixel_values_digest"]) == list(
+        t_off.non_tensor_batch["teacher_pixel_values_digest"]
+    )
+    assert forward_check("teacher", list(t_on.non_tensor_batch["teacher_multi_modal_inputs"]),
+                         t_on.non_tensor_batch["teacher_pixel_values_digest"])[0] == 24
+
+
+def test_write_pixel_values_check(tmp_path):
+    import json
+
+    from omegaconf import OmegaConf
+
+    import verl.trainer.ppo.ray_trainer as rt
+
+    t = rt.RayPPOTrainer.__new__(rt.RayPPOTrainer)
+    t.config = OmegaConf.create({"trainer": {"rollout_data_dir": str(tmp_path / "rollouts")}})
+    t._teacher_digest_seconds = 0.5
+    batch = rollout(True, list(range(3 * N_RESP)))
+    batch.non_tensor_batch["pixel_values_digest_seconds"] = np.full(24, 0.25, dtype=object)
+    metrics = {"actor/pixel_values_check/actor_rows_equal": 24.0, "actor/pixel_values_check/actor_forward_seconds": 1.0,
+               "actor/pixel_values_check/teacher_rows_equal": 23.0,
+               "actor/pixel_values_check/teacher_forward_seconds": 2.0}
+    for step in (1, 2):
+        t.global_steps = step
+        t._write_pixel_values_check(batch, {"actor": (24, 3), "teacher": (24, 3)}, metrics)
+    records = json.loads((tmp_path / "PIXEL_VALUES_CHECK.json").read_text())
+    assert len(records) == 4
+    assert records[2] == {"update": 2, "kind": "actor", "rows": 24, "distinct_objects": 3,
+                          "rows_equal_at_forward": 24, "check_seconds": 7.0}
+    assert records[3] == {"update": 2, "kind": "teacher", "rows": 24, "distinct_objects": 3,
+                          "rows_equal_at_forward": 23, "check_seconds": 2.5}
+
+    import importlib.util
+    import os
+
+    spec = importlib.util.spec_from_file_location(
+        "watch_training", os.path.join(os.path.dirname(__file__), "watch_training.py"))
+    watch = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(watch)
+    assert watch.pixel_values_mismatch(str(tmp_path / "PIXEL_VALUES_CHECK.json")) == (
+        "PIXEL_VALUES_CHECK update 1 teacher: 23 of 24 rows equal")
+    assert watch.pixel_values_mismatch(str(tmp_path / "none.json")) is None

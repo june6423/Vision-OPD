@@ -16,6 +16,7 @@ import heapq
 import logging
 import os
 import random
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Optional
 from uuid import uuid4
@@ -41,6 +42,7 @@ from verl.utils.chat_template import initialize_system_prompt, resolve_custom_ch
 from verl.utils.dataset.rl_dataset import RLHFDataset, get_dataset_class
 from verl.utils.fs import copy_to_local
 from verl.utils.model import compute_position_id_with_mask
+from verl.utils.pixel_values_check import tensor_digest
 from verl.utils.ray_utils import get_event_loop
 from verl.utils.rollout_trace import (
     RolloutTraceConfig,
@@ -757,6 +759,10 @@ class AgentLoopWorker:
             images_seqlens = torch.repeat_interleave(image_grid_thw[:, 1] * image_grid_thw[:, 2], image_grid_thw[:, 0])
             multi_modal_inputs["images_seqlens"] = images_seqlens
         pixel_values = multi_modal_inputs.get("pixel_values")
+        if pixel_values is not None:  # digest of the processor output before the share (PIXEL_VALUES_CHECK.json)
+            digest_start = time.perf_counter()
+            output.extra_fields["pixel_values_digest"] = tensor_digest(pixel_values)
+            output.extra_fields["pixel_values_digest_seconds"] = time.perf_counter() - digest_start
         if self._shared_pixel_values is not None and pixel_values is not None:
             for earlier in self._shared_pixel_values:
                 if earlier.shape == pixel_values.shape and earlier.dtype == pixel_values.dtype and torch.equal(

@@ -35,6 +35,7 @@ from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, u
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
 from verl.utils.metric import AggregationType, Metric, reduce_metrics
+from verl.utils.pixel_values_check import row_digests
 from verl.utils.profiler import GPUMemoryLogger
 from verl.utils.py_functional import append_to_dict
 from verl.utils.seqlen_balancing import prepare_dynamic_batch, restore_dynamic_batch
@@ -359,6 +360,8 @@ class DataParallelPPOActor(BasePPOActor):
             from verl.utils.model import extract_multi_modal_inputs
 
             multi_modal_inputs = extract_multi_modal_inputs(micro_batch["multi_modal_inputs"])
+            if "pixel_values_digest" in micro_batch:
+                self._check_pixel_values_at_forward(micro_batch, multi_modal_inputs)
 
         with torch.autocast(device_type=self.device_name, dtype=self.param_dtype):
             input_ids = micro_batch["input_ids"]
@@ -889,9 +892,26 @@ class DataParallelPPOActor(BasePPOActor):
             outputs["sum_pi_squared"] = sum_pi_squared
         return outputs
 
+    def _check_pixel_values_at_forward(self, micro_batch: dict, multi_modal_inputs: dict) -> None:
+        """Count the rows whose pixel_values at the forward have the digest of the processor output before the share.
+
+        The digests are of the row slices of the concatenated tensor that the model gets. Nothing is changed.
+        """
+        start = time.perf_counter()
+        rows = [
+            (m, d)
+            for m, d in zip(micro_batch["multi_modal_inputs"], micro_batch["pixel_values_digest"], strict=True)
+            if m is not None and m.get("pixel_values") is not None
+        ]
+        at_forward = row_digests(multi_modal_inputs["pixel_values"], [m["pixel_values"].shape[0] for m, _ in rows])
+        counts = self._pixel_values_check[micro_batch.get("pixel_values_check_kind", "actor")]
+        counts[0] += sum(a == d for a, (_, d) in zip(at_forward, rows, strict=True))
+        counts[1] += time.perf_counter() - start
+
     @GPUMemoryLogger(role="dp actor", logger=logger)
     def update_policy(self, data: DataProto):
         self._current_global_steps = data.meta_info.get("global_steps")
+        self._pixel_values_check = {"actor": [0, 0.0], "teacher": [0, 0.0]}  # rows equal, seconds
         # make sure we are in training mode
         self.actor_module.train()
 
@@ -948,6 +968,9 @@ class DataParallelPPOActor(BasePPOActor):
             non_tensor_select_keys.append("multi_modal_inputs")
         if has_teacher_multi_modal_inputs:
             non_tensor_select_keys.append("teacher_multi_modal_inputs")
+        for key in ("pixel_values_digest", "teacher_pixel_values_digest"):  # PIXEL_VALUES_CHECK.json
+            if key in data.non_tensor_batch:
+                non_tensor_select_keys.append(key)
         if self.use_prefix_grouper and "uid" in data.non_tensor_batch.keys():
             non_tensor_select_keys.append("uid")
 
@@ -1067,6 +1090,9 @@ class DataParallelPPOActor(BasePPOActor):
                         }
                         if "teacher_multi_modal_inputs" in model_inputs:
                             teacher_inputs["multi_modal_inputs"] = model_inputs["teacher_multi_modal_inputs"]
+                        if "teacher_pixel_values_digest" in model_inputs:
+                            teacher_inputs["pixel_values_digest"] = model_inputs["teacher_pixel_values_digest"]
+                            teacher_inputs["pixel_values_check_kind"] = "teacher"
                         teacher_model = self.teacher_module or self.actor_module
                         if use_trust_region_teacher and (
                             self.teacher_module is None or self.teacher_module is self.actor_module
@@ -1257,6 +1283,9 @@ class DataParallelPPOActor(BasePPOActor):
                 stage_wall_time_totals["timing_s/update_actor/teacher_ema_update"] += (
                     time.perf_counter() - teacher_update_start
                 )
+        for kind, (rows_equal, seconds) in self._pixel_values_check.items():
+            metrics[f"actor/pixel_values_check/{kind}_rows_equal"] = rows_equal
+            metrics[f"actor/pixel_values_check/{kind}_forward_seconds"] = seconds
         if self_distillation_enabled:
             for key, total_time in stage_wall_time_totals.items():
                 metrics[key] = Metric(aggregation=AggregationType.MAX, value=total_time)

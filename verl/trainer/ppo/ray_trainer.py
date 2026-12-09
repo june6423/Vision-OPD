@@ -67,6 +67,7 @@ from verl.utils.debug import marked_timer
 from verl.utils.import_utils import load_class_from_fqn
 from verl.utils.model import compute_position_id_with_mask
 from verl.utils.metric import reduce_metrics
+from verl.utils.pixel_values_check import tensor_digest
 from verl.utils.py_functional import rename_dict
 from verl.utils.rollout_skip import RolloutSkip
 from verl.utils.seqlen_balancing import calculate_workload, get_seqlen_balanced_partitions, log_seqlen_unbalance
@@ -1388,6 +1389,16 @@ class RayPPOTrainer:
                 teacher_position_ids_list.append(teacher_position_ids)
                 teacher_response_start_idx_list.append(teacher_response_start_idx)
                 teacher_multi_modal_inputs_list.append(teacher_multi_modal_inputs)
+            # digest of the processor output before the share (PIXEL_VALUES_CHECK.json)
+            digest_start = time.perf_counter()
+            teacher_pixel_values_digest = np.array(
+                [
+                    tensor_digest(m["pixel_values"]) if m is not None and "pixel_values" in m else None
+                    for m in teacher_multi_modal_inputs_list
+                ],
+                dtype=object,
+            )
+            self._teacher_digest_seconds = time.perf_counter() - digest_start
             # the rows of one prompt have equal teacher pixel_values: keep one tensor object for them
             share_equal_pixel_values(teacher_multi_modal_inputs_list)
 
@@ -1437,7 +1448,10 @@ class RayPPOTrainer:
                     "teacher_response_start_idx": torch.stack(teacher_response_start_idx_list).to(device),
                     "self_distillation_mask": teacher_present_mask,
                 },
-                non_tensors={"teacher_multi_modal_inputs": teacher_multi_modal_inputs_list},
+                non_tensors={
+                    "teacher_multi_modal_inputs": teacher_multi_modal_inputs_list,
+                    "teacher_pixel_values_digest": teacher_pixel_values_digest,
+                },
             ), metrics
 
         response_texts = [self.tokenizer.decode(ids, skip_special_tokens=True) for ids in responses]
@@ -2311,6 +2325,30 @@ class RayPPOTrainer:
             actor_output = self.actor_rollout_wg.update_actor(batch)
         return actor_output
 
+    def _write_pixel_values_check(self, batch: DataProto, counts: dict, actor_metrics: dict) -> None:
+        """Append the records of this update to PIXEL_VALUES_CHECK.json, next to trainer.rollout_data_dir."""
+        before_seconds = {
+            "actor": sum(s for s in batch.non_tensor_batch.get("pixel_values_digest_seconds", []) if s is not None),
+            "teacher": getattr(self, "_teacher_digest_seconds", 0.0),
+        }
+        records = getattr(self, "_pixel_values_check_records", [])
+        for kind in ("actor", "teacher"):
+            records.append(
+                {
+                    "update": self.global_steps,
+                    "kind": kind,
+                    "rows": counts[kind][0],
+                    "distinct_objects": counts[kind][1],
+                    "rows_equal_at_forward": int(actor_metrics.get(f"actor/pixel_values_check/{kind}_rows_equal", 0)),
+                    "check_seconds": before_seconds[kind]
+                    + actor_metrics.get(f"actor/pixel_values_check/{kind}_forward_seconds", 0.0),
+                }
+            )
+        self._pixel_values_check_records = records
+        path = os.path.join(os.path.dirname(self.config.trainer.rollout_data_dir.rstrip("/")), "PIXEL_VALUES_CHECK.json")
+        with open(path, "w") as f:
+            json.dump(records, f, indent=1)
+
     def _update_critic(self, batch: DataProto) -> DataProto:
         if self.use_legacy_worker_impl == "disable":
             batch_td = batch.to_tensordict()
@@ -2589,13 +2627,17 @@ class RayPPOTrainer:
                             self_distillation_batch, self_distillation_metrics = self_distillation_data
                             batch = batch.union(self_distillation_batch)
                             metrics.update(self_distillation_metrics)
-                        rows, distinct = count_pixel_values_objects(batch.non_tensor_batch.get("multi_modal_inputs", []))
-                        t_rows, t_distinct = count_pixel_values_objects(
-                            batch.non_tensor_batch.get("teacher_multi_modal_inputs", [])
-                        )
+                        pixel_values_counts = {
+                            "actor": count_pixel_values_objects(batch.non_tensor_batch.get("multi_modal_inputs", [])),
+                            "teacher": count_pixel_values_objects(
+                                batch.non_tensor_batch.get("teacher_multi_modal_inputs", [])
+                            ),
+                        }
                         print(
-                            f"pixel_values objects step {self.global_steps}: rollout rows {rows} distinct {distinct}, "
-                            f"teacher rows {t_rows} distinct {t_distinct}",
+                            f"pixel_values objects step {self.global_steps}: "
+                            f"rollout rows {pixel_values_counts['actor'][0]} distinct {pixel_values_counts['actor'][1]}, "
+                            f"teacher rows {pixel_values_counts['teacher'][0]} "
+                            f"distinct {pixel_values_counts['teacher'][1]}",
                             flush=True,
                         )
 
@@ -2667,6 +2709,7 @@ class RayPPOTrainer:
                             actor_output = self._update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
+                        self._write_pixel_values_check(batch, pixel_values_counts, actor_output_metrics)
 
                     # Log rollout generations if enabled
                     rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
