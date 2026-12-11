@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import time
 import uuid
 from collections import defaultdict
@@ -2011,9 +2012,8 @@ class RayPPOTrainer:
             self.config.trainer.get("max_critic_ckpt_to_keep", None) if not remove_previous_ckpt_in_save else 1
         )
 
-        self.actor_rollout_wg.save_checkpoint(
-            actor_local_path, actor_remote_path, self.global_steps, max_ckpt_to_keep=max_actor_ckpt_to_keep
-        )
+        # the trainer removes old step folders after the tracker file names the new one (end of this function)
+        self.actor_rollout_wg.save_checkpoint(actor_local_path, actor_remote_path, self.global_steps, max_ckpt_to_keep=None)
 
         if self.use_critic:
             critic_local_path = os.path.join(local_global_step_folder, str(Role.Critic))
@@ -2049,6 +2049,27 @@ class RayPPOTrainer:
         )
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
+        if max_actor_ckpt_to_keep:
+            steps = sorted(
+                int(m.group(1))
+                for m in (re.fullmatch(r"global_step_(\d+)", n) for n in os.listdir(self.config.trainer.default_local_dir))
+                if m
+            )
+            for s in steps[:-max_actor_ckpt_to_keep]:
+                if s != self.global_steps:
+                    old = os.path.join(self.config.trainer.default_local_dir, f"global_step_{s}")
+                    print(f"Remove checkpoint folder {old}")
+                    shutil.rmtree(old)
+
+    def _write_resume_check_batch(self, event, batch_dict):
+        """With RESUME_CHECK_PATH set: append the next step and the row indices of its batch."""
+        path = os.environ.get("RESUME_CHECK_PATH")
+        if not path:
+            return
+        rows = [(e or {}).get("row_index") if isinstance(e, dict) else None for e in batch_dict.get("extra_info", [])]
+        rec = {"event": event, "next_global_step": self.global_steps, "next_batch_row_index": rows, "time": time.time()}
+        with open(path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
@@ -2331,7 +2352,13 @@ class RayPPOTrainer:
             "actor": sum(s for s in batch.non_tensor_batch.get("pixel_values_digest_seconds", []) if s is not None),
             "teacher": getattr(self, "_teacher_digest_seconds", 0.0),
         }
-        records = getattr(self, "_pixel_values_check_records", [])
+        path = os.path.join(os.path.dirname(self.config.trainer.rollout_data_dir.rstrip("/")), "PIXEL_VALUES_CHECK.json")
+        records = getattr(self, "_pixel_values_check_records", None)
+        if records is None:  # first update of this start: keep the records of the earlier updates of a resumed run
+            records = []
+            if os.path.exists(path):
+                with open(path) as f:
+                    records = [r for r in json.load(f) if r["update"] < self.global_steps]
         for kind in ("actor", "teacher"):
             records.append(
                 {
@@ -2345,7 +2372,6 @@ class RayPPOTrainer:
                 }
             )
         self._pixel_values_check_records = records
-        path = os.path.join(os.path.dirname(self.config.trainer.rollout_data_dir.rstrip("/")), "PIXEL_VALUES_CHECK.json")
         with open(path, "w") as f:
             json.dump(records, f, indent=1)
 
@@ -2404,10 +2430,22 @@ class RayPPOTrainer:
         self._load_checkpoint()
 
         current_epoch = self.global_steps // len(self.train_dataloader)
+        # pending record of the row indices of the next batch: after a resume, and before a stop (STOP_AFTER_SAVE_STEP)
+        resume_check_event = None
+        if self.global_steps > 0:
+            print(f"RESUMED_FROM_GLOBAL_STEP {self.global_steps}")
+            resume_check_event = "resume"
+        stop_after_save_step = os.environ.get("STOP_AFTER_SAVE_STEP")
+        stop_after_save_step = int(stop_after_save_step) if stop_after_save_step else None
 
         # perform validation before training
         # currently, we only support validation using the reward_function.
-        if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
+        # a resumed run does not repeat it: the first start made it at step 0
+        if (
+            self.val_reward_fn is not None
+            and self.config.trainer.get("val_before_train", True)
+            and self.global_steps == 0
+        ):
             val_metrics = self._validate()
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
@@ -2437,6 +2475,13 @@ class RayPPOTrainer:
 
         for epoch in range(current_epoch, self.config.trainer.total_epochs):
             for batch_dict in self.train_dataloader:
+                if resume_check_event is not None:
+                    self._write_resume_check_batch(resume_check_event, batch_dict)
+                    if resume_check_event == "stop":
+                        print(f"STOP_AFTER_SAVE_STEP={stop_after_save_step}: the training stops before step {self.global_steps}")
+                        progress_bar.close()
+                        return
+                    resume_check_event = None
                 if hasattr(self.actor_rollout_wg, "async_calls_finalize_fn_exec"):
                     self.actor_rollout_wg.async_calls_finalize_fn_exec(blocking=False)
                 metrics = {}
@@ -2747,6 +2792,8 @@ class RayPPOTrainer:
                         print("Force saving checkpoint: ESI instance expiration approaching.")
                     with marked_timer("save_checkpoint", timing_raw, color="green"):
                         self._save_checkpoint()
+                    if self.global_steps == stop_after_save_step:
+                        resume_check_event = "stop"
 
                 with marked_timer("stop_profile", timing_raw):
                     next_step_profile = (

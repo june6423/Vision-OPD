@@ -794,7 +794,8 @@ class DataParallelPPOActor(BasePPOActor):
         squares = torch.stack(squares)
         torch.distributed.all_reduce(squares)
         squares = squares.cpu()
-        self.update_norm_step += 1
+        step = getattr(self, "_current_global_steps", None)  # the global step, also after a resume
+        self.update_norm_step = int(step) if step is not None else self.update_norm_step + 1
         self.last_update_norm = float(squares.sum().sqrt())
         if torch.distributed.get_rank() == 0:
             new_file = not os.path.exists(self.update_norms_path)

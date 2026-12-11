@@ -19,6 +19,8 @@ import datetime
 import json
 import logging
 import os
+import re
+import time
 import warnings
 from dataclasses import asdict
 from typing import Any, Optional
@@ -571,7 +573,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if role == "actor" and optim_config is not None:
             from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
 
-            actor_optimizer = build_optimizer(actor_module_fsdp.parameters(), optim_config)
+            if optim_config.optimizer == "FlatMuonAdamW":
+                from verl.workers.actor.muon import build_flat_muon_adamw
+
+                actor_optimizer = build_flat_muon_adamw(actor_module_fsdp, optim_config)
+            else:
+                actor_optimizer = build_optimizer(actor_module_fsdp.parameters(), optim_config)
 
             total_steps = optim_config.get("total_training_steps", 0)
             num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
@@ -939,6 +946,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 processing_class=self.processor if self.processor is not None else self.tokenizer,
                 checkpoint_config=self.config.actor.checkpoint,
             )
+            self._write_resume_check("init", None)
 
         if not self._is_actor and self._is_rollout:
             # If ActorRolloutRefWorker is initialized as a standalone rollout,
@@ -1148,7 +1156,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.save_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, global_step=global_step, max_ckpt_to_keep=max_ckpt_to_keep
         )
+        teacher = self._ema_teacher_module()
+        if teacher is not None:  # the EMA teacher after the update of this step
+            torch.save([p.detach().cpu() for p in teacher.parameters()], self._teacher_ckpt_path(local_path))
         dist.barrier()
+        self._write_resume_check("save", global_step)
 
         if self._is_lora and hasattr(getattr(self, "actor_module", self.actor_module_fsdp), "peft_config"):
             lora_save_path = os.path.join(local_path, "lora_adapter")
@@ -1205,12 +1217,52 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         self.checkpoint_manager.load_checkpoint(
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
+        teacher = self._ema_teacher_module() if self._is_actor else None
+        if teacher is not None:
+            saved = torch.load(self._teacher_ckpt_path(local_path), weights_only=True)
+            params = list(teacher.parameters())
+            assert len(saved) == len(params), f"teacher checkpoint has {len(saved)} tensors, module has {len(params)}"
+            with torch.no_grad():
+                for p, t in zip(params, saved, strict=True):
+                    assert p.shape == t.shape and p.dtype == t.dtype, f"teacher tensor {p.shape} {p.dtype} != {t.shape} {t.dtype}"
+                    p.data.copy_(t)
+            print(f"Loaded EMA teacher from {self._teacher_ckpt_path(local_path)}")
+        self._write_resume_check("load", int(re.search(r"global_step_(\d+)", local_path).group(1)))
 
         if self._is_offload_param:
             offload_fsdp_model_to_cpu(self.actor_module_fsdp)
 
         if self._is_offload_optimizer:
             offload_fsdp_optimizer(self.actor_optimizer)
+
+    def _ema_teacher_module(self):
+        """The separate teacher module that the actor updates (EMA teacher), else None."""
+        teacher = getattr(getattr(self, "actor", None), "teacher_module", None)
+        if not isinstance(teacher, torch.nn.Module) or teacher is self.actor_module_fsdp:
+            return None
+        return teacher
+
+    def _teacher_ckpt_path(self, local_path):
+        return os.path.join(local_path, f"teacher_world_size_{self.world_size}_rank_{self.rank}.pt")
+
+    def _write_resume_check(self, event, global_step):
+        """With RESUME_CHECK_PATH set: append the step, the next learning rate and sha256 of the optimizer
+        state, the EMA teacher and the actor weights (rank 0)."""
+        path = os.environ.get("RESUME_CHECK_PATH")
+        if not path or self.rank != 0 or not self._is_actor:
+            return
+        from verl.workers.actor.muon import module_digest, optimizer_digests
+
+        rec = {"event": event, "global_step": global_step, "time": time.time()}
+        lr = self.actor_lr_scheduler.get_last_lr()[0]
+        rec["lr_next_update"] = lr.item() if torch.is_tensor(lr) else lr
+        if hasattr(self.actor_optimizer, "segments"):
+            rec.update(optimizer_digests(self.actor_optimizer))
+        teacher = self._ema_teacher_module()
+        rec["teacher_sha256"] = module_digest(teacher) if teacher is not None else None
+        rec["actor_sha256"] = module_digest(self.actor_module_fsdp)
+        with open(path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def start_profile(self, **kwargs) -> None:

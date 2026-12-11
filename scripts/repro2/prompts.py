@@ -83,7 +83,7 @@ def first_prompt_raw(path):
 
 def assemble(a):
     res = {"models": {}, "training_row": None, "in_training_eval_item": None, "checks": {}, "differences": {}}
-    for tag in ["B", "P", "O"]:
+    for tag in a.tags.split(","):
         path = os.path.join(a.prompt_dir, f"{tag}.json")
         if os.path.exists(path):
             with open(path) as f:
@@ -131,6 +131,7 @@ def main():
     s.add_argument("--rollout-dir", required=True)
     s.add_argument("--evalsteps-raw-dir", required=True)
     s.add_argument("--out", required=True)
+    s.add_argument("--tags", default="B,P,O", help="comma-separated model tags of the prompt files")
     a = p.parse_args()
     render(a) if a.mode == "render" else assemble(a)
 
