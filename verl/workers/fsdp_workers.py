@@ -1251,13 +1251,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         path = os.environ.get("RESUME_CHECK_PATH")
         if not path or self.rank != 0 or not self._is_actor:
             return
-        from verl.workers.actor.muon import module_digest, optimizer_digests
+        from verl.workers.actor.muon import adamw_digests, module_digest, optimizer_digests
 
         rec = {"event": event, "global_step": global_step, "time": time.time()}
         lr = self.actor_lr_scheduler.get_last_lr()[0]
         rec["lr_next_update"] = lr.item() if torch.is_tensor(lr) else lr
         if hasattr(self.actor_optimizer, "segments"):
             rec.update(optimizer_digests(self.actor_optimizer))
+        else:
+            rec.update(adamw_digests(self.actor_optimizer))
         teacher = self._ema_teacher_module()
         rec["teacher_sha256"] = module_digest(teacher) if teacher is not None else None
         rec["actor_sha256"] = module_digest(self.actor_module_fsdp)

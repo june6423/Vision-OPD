@@ -79,19 +79,26 @@ def eval_steps(out):
     return {int(n) for n in os.listdir(d) if n.isdigit() and os.path.isdir(os.path.join(d, n))} if os.path.isdir(d) else set()
 
 
-def table_d(out, base_out, meas):
+def table_d(out, base_out, meas, step_pairs=None, names=("M", "A")):
     """M - A at each step that both runs evaluated. Accuracy: bootstrap of items inside each fast benchmark
-    (the mean over benchmarks uses the same draws). Stop, loop and repeat share: bootstrap over the pooled items."""
+    (the mean over benchmarks uses the same draws). Stop, loop and repeat share: bootstrap over the pooled items.
+    step_pairs: (step of out, step of base_out) pairs in place of equal steps; a pair that a run did not evaluate
+    is left out. names: the labels of the two runs in the column names."""
     rng = np.random.default_rng(0)
     rows = []
-    for s in sorted(eval_steps(out) & eval_steps(base_out)):
-        row = {"step": s}
+    if step_pairs is None:
+        pairs = [(s, s) for s in sorted(eval_steps(out) & eval_steps(base_out))]
+    else:
+        pairs = [(s, sb) for s, sb in step_pairs if s in eval_steps(out) and sb in eval_steps(base_out)]
+    M, A = names
+    for s, sb in pairs:
+        row = {"step": s} if step_pairs is None else {"step": s, "base_step": sb}
         acc_boot = []
         pooled = {"M": [], "A": []}
         n_correct_differs = n_text_differs = 0
         for bench in T.FAST:
             rm = T.load_judge(T.evalstep_file(out, s, bench))
-            ra = T.load_judge(T.evalstep_file(base_out, s, bench))
+            ra = T.load_judge(T.evalstep_file(base_out, sb, bench))
             uids = sorted(set(rm) & set(ra))
             cm = np.array([float(T.is_correct(rm[u])) for u in uids])
             ca = np.array([float(T.is_correct(ra[u])) for u in uids])
@@ -104,15 +111,15 @@ def table_d(out, base_out, meas):
             b = 100 * d[idx].mean(axis=1)
             acc_boot.append(b)
             row[f"n_{bench}"] = len(uids)
-            row[f"acc_{bench}_M"], row[f"acc_{bench}_A"] = 100 * float(cm.mean()), 100 * float(ca.mean())
-            row[f"acc_{bench}_M-A"] = 100 * float(d.mean())
-            row[f"acc_{bench}_M-A_lo"], row[f"acc_{bench}_M-A_hi"] = T.ci(b)
+            row[f"acc_{bench}_{M}"], row[f"acc_{bench}_{A}"] = 100 * float(cm.mean()), 100 * float(ca.mean())
+            row[f"acc_{bench}_{M}-{A}"] = 100 * float(d.mean())
+            row[f"acc_{bench}_{M}-{A}_lo"], row[f"acc_{bench}_{M}-{A}_hi"] = T.ci(b)
             n_correct_differs += int((cm != ca).sum())
             n_text_differs += sum(rm[u]["model_answer"] != ra[u]["model_answer"] for u in uids)
-        row["acc_mean_M"] = float(np.mean([row[f"acc_{b}_M"] for b in T.FAST]))
-        row["acc_mean_A"] = float(np.mean([row[f"acc_{b}_A"] for b in T.FAST]))
-        row["acc_mean_M-A"] = row["acc_mean_M"] - row["acc_mean_A"]
-        row["acc_mean_M-A_lo"], row["acc_mean_M-A_hi"] = T.ci(np.mean(acc_boot, axis=0))
+        row[f"acc_mean_{M}"] = float(np.mean([row[f"acc_{b}_{M}"] for b in T.FAST]))
+        row[f"acc_mean_{A}"] = float(np.mean([row[f"acc_{b}_{A}"] for b in T.FAST]))
+        row[f"acc_mean_{M}-{A}"] = row[f"acc_mean_{M}"] - row[f"acc_mean_{A}"]
+        row[f"acc_mean_{M}-{A}_lo"], row[f"acc_mean_{M}-{A}_hi"] = T.ci(np.mean(acc_boot, axis=0))
         n = len(pooled["M"])
         row["n"] = n
         idx = rng.integers(0, n, size=(T.N_BOOT, n))
@@ -120,9 +127,9 @@ def table_d(out, base_out, meas):
             vm = np.array([x[key] for x in pooled["M"]])
             va = np.array([x[key] for x in pooled["A"]])
             d = vm - va
-            row[f"{name}_M"], row[f"{name}_A"] = float(vm.mean()), float(va.mean())
-            row[f"{name}_M-A"] = float(d.mean())
-            row[f"{name}_M-A_lo"], row[f"{name}_M-A_hi"] = T.ci(d[idx].mean(axis=1))
+            row[f"{name}_{M}"], row[f"{name}_{A}"] = float(vm.mean()), float(va.mean())
+            row[f"{name}_{M}-{A}"] = float(d.mean())
+            row[f"{name}_{M}-{A}_lo"], row[f"{name}_{M}-{A}_hi"] = T.ci(d[idx].mean(axis=1))
         if s == 0:
             row["step0_items_other_correctness"] = n_correct_differs
             row["step0_items_other_response_text"] = n_text_differs
@@ -155,19 +162,20 @@ def new_ids_means(out):
     return res
 
 
-def table_k(out, base_out):
+def table_k(out, base_out, names=("M", "A")):
     keys = {"kd_loss": "actor/vopd_loss", "grad_norm": "actor/grad_norm", "entropy": "actor/entropy"}
+    M, A = names
     runs = {}
-    for run, d in (("M", out), ("A", base_out)):
+    for run, d in ((M, out), (A, base_out)):
         m = T.read_metrics(d)
         runs[run] = {"metrics": m, "norm": update_norms_all(d), "new_ids": new_ids_means(d)}
-    steps = sorted(s for s in set(runs["M"]["norm"]) | set(runs["A"]["norm"]) | set(runs["M"]["new_ids"]) if s > 0)
+    steps = sorted(s for s in set(runs[M]["norm"]) | set(runs[A]["norm"]) | set(runs[M]["new_ids"]) if s > 0)
     rows = []
     nan = float("nan")
     for s in steps:
         row = {"step": s}
         for name in ["kd_loss", "grad_norm", "update_norm_all", "entropy", "new_ids_mean"]:
-            for run in ("M", "A"):
+            for run in (M, A):
                 r = runs[run]
                 if name in keys:
                     v = r["metrics"].get(s, {}).get(keys[name], nan)
@@ -176,7 +184,7 @@ def table_k(out, base_out):
                 else:
                     v = r["new_ids"].get(s, nan)
                 row[f"{name}_{run}"] = float(v)
-            row[f"{name}_M-A"] = row[f"{name}_M"] - row[f"{name}_A"]
+            row[f"{name}_{M}-{A}"] = row[f"{name}_{M}"] - row[f"{name}_{A}"]
         rows.append(row)
     return rows
 

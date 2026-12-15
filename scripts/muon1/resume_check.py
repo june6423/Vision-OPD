@@ -42,6 +42,8 @@ def main():
         "teacher_after_next_update_differs_from_loaded": bool(saves_after)
         and saves_after[0]["teacher_sha256"] != load["teacher_sha256"],
         "load_before_first_update_after_resume": ev.index(load) < ev.index(resume),
+        # the records hold a digest of the optimizer moments (AdamW, or the AdamW part of FlatMuonAdamW)
+        "optimizer_moments_digest_present": before["adamw_moments_sha256"] is not None,
     }
     ok = all(equal.values()) and all(v for k, v in checks.items() if k != "equal_before_stop_and_after_resume")
     res = {"pass": ok, "before_stop": before, "after_resume": after, "checkpoints_at_stop": ckpts, "checks": checks,

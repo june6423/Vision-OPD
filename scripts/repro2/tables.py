@@ -219,10 +219,10 @@ def table_c(out, meas):
 
 # ---------- Table R ----------
 
-def blocks_of(steps):
+def blocks_of(steps, size=10):
     out = []
     for s in steps:
-        b = (s - 1) // 10
+        b = (s - 1) // size
         if out and out[-1][0] == b:
             out[-1][1].append(s)
         else:
@@ -230,7 +230,7 @@ def blocks_of(steps):
     return [ss for _, ss in out]
 
 
-def table_r(out, meas, metrics):
+def table_r(out, meas, metrics, block_size=10):
     files = glob.glob(os.path.join(out, "rollouts", "*.jsonl"))
     steps = sorted(int(os.path.basename(f).split(".")[0]) for f in files)
     per_step = {}
@@ -251,7 +251,7 @@ def table_r(out, meas, metrics):
                      "clip_ratio": mt.get("response_length/clip_ratio", float("nan"))})
     block_rows = []
     block_units = []
-    for ss in blocks_of(steps):
+    for ss in blocks_of(steps, block_size):
         units = defaultdict(list)  # (step, prompt row) -> responses
         for s in ss:
             prompts, m = per_step[s]

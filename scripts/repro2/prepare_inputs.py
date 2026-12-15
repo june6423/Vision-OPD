@@ -1,7 +1,7 @@
 """Build the inputs of one run: train parquet, in-training evaluation parquet, standalone benchmark JSONs.
 
 Full mode: all training rows (row_index added to extra_info), the fast set, the 6 benchmark JSONs.
-Pilot mode: the 96 training prompts with the most prompt tokens first, then 96 other rows;
+Pilot mode: the N training prompts with the most prompt tokens first, then N other rows (N: --pilot-train-rows, default 96);
 for each benchmark the item with the most image pixels and random.Random(0).sample(rest, 19).
 """
 
@@ -30,8 +30,7 @@ BENCH_JSON = {
     "mme-realworld": "MME_RealWorld.json",
     "mme-realworld-cn": "MME_RealWorld_CN.json",
 }
-PILOT_TRAIN_FIRST = 96
-PILOT_TRAIN_SECOND = 96
+PILOT_TRAIN_FIRST = 96  # default of --pilot-train-rows
 PILOT_PER_BENCH_RANDOM = 19
 
 
@@ -79,16 +78,16 @@ class PromptCounter:
         return len(self.tok(text, add_special_tokens=False).input_ids) - 1 + n_img, pixels
 
 
-def build_train(src_parquet, out_path, pilot, counter, lengths):
+def build_train(src_parquet, out_path, pilot, counter, lengths, pilot_rows=PILOT_TRAIN_FIRST):
     ds = datasets.load_dataset("parquet", data_files=src_parquet, split="train")
     ds = ds.map(lambda ex, i: {"extra_info": {**ex["extra_info"], "row_index": i}}, with_indices=True)
     counts = [counter.count(ex["prompt"][0]["content"], ex["images"][0]["path"])[0] for ex in ds]
     lengths["train"] = summarize(counts)
     if pilot:
         order = sorted(range(len(ds)), key=lambda i: (-counts[i], i))
-        first = order[:PILOT_TRAIN_FIRST]
-        rest = sorted(order[PILOT_TRAIN_FIRST:])
-        second = random.Random(0).sample(rest, PILOT_TRAIN_SECOND)
+        first = order[:pilot_rows]
+        rest = sorted(order[pilot_rows:])
+        second = random.Random(0).sample(rest, pilot_rows)
         ds = ds.select(first + second)
         lengths["pilot_train_rows"] = {"update1": first, "update2": second}
     ds.to_parquet(out_path)
@@ -160,11 +159,14 @@ def main():
     p.add_argument("--eval-data-dir", required=True)
     p.add_argument("--out-dir", required=True)
     p.add_argument("--pilot", action="store_true")
+    p.add_argument("--pilot-train-rows", type=int, default=PILOT_TRAIN_FIRST,
+                   help="pilot: training rows of each update (the most prompt tokens first, then a random sample)")
     a = p.parse_args()
     os.makedirs(a.out_dir, exist_ok=True)
     counter = PromptCounter(a.model_dir, os.path.join(REPO, "chat_templates", "perception_chat_template_qwen35.jinja"))
     lengths = {}
-    n_train = build_train(a.train_parquet, os.path.join(a.out_dir, "train.parquet"), a.pilot, counter, lengths)
+    n_train = build_train(a.train_parquet, os.path.join(a.out_dir, "train.parquet"), a.pilot, counter, lengths,
+                          a.pilot_train_rows)
     selection, n_val = build_eval(
         a.eval_data_dir, os.path.join(a.out_dir, "eval_json"), os.path.join(a.out_dir, "val_fast.parquet"),
         a.pilot, counter, lengths,

@@ -872,6 +872,116 @@ class RayPPOTrainer:
             raise TypeError(f"Unsupported message content type: {type(content)}")
         return teacher_messages
 
+    def _write_teacher_prompt_check(
+        self,
+        batch: DataProto,
+        answers: list[str],
+        hint_template: str,
+        teacher_input_ids_list: list[torch.Tensor],
+        teacher_response_start_idx_list: list[torch.Tensor],
+        teacher_multi_modal_inputs_list: list,
+        max_reprompt_len: int,
+    ) -> None:
+        """Write TEACHER_PROMPT_CHECK.json (path in env TEACHER_PROMPT_CHECK_PATH) one time, at the first update
+        that finds no file. Rows: the row with the most student prompt tokens, then the first rows of two other
+        prompts. The student values come from the batch of the actor forward, the teacher values from the
+        processor output of the teacher forward. Nothing is changed."""
+        path = os.environ["TEACHER_PROMPT_CHECK_PATH"]
+        if os.path.exists(path):
+            return
+        prompts = batch.batch["prompts"].cpu()
+        prompt_mask = batch.batch["attention_mask"][:, : prompts.shape[1]].cpu().bool()
+        n_student = prompt_mask.sum(dim=1).tolist()
+        uids = batch.non_tensor_batch["uid"]
+        rows = [max(range(len(n_student)), key=lambda i: (n_student[i], -i))]
+        for i in range(len(n_student)):
+            if len(rows) == 3:
+                break
+            if all(uids[i] != uids[j] for j in rows):
+                rows.append(i)
+
+        def digests(m):
+            if m is None:
+                return None
+            return {k: tensor_digest(v.cpu()) for k, v in sorted(m.items()) if isinstance(v, torch.Tensor)}
+
+        records = []
+        for i in rows:
+            student_text = self.tokenizer.decode(prompts[i][prompt_mask[i]].tolist(), skip_special_tokens=False)
+            n_teacher = int(teacher_response_start_idx_list[i])
+            teacher_text = self.tokenizer.decode(teacher_input_ids_list[i][:n_teacher].tolist(), skip_special_tokens=False)
+            hint = hint_template.format(answer=answers[i])
+            end = student_text.rfind("<|im_end|>")  # end of the last user message; the generation prompt follows
+            expected = student_text[:end] + hint + student_text[end:] if end >= 0 else None
+            student_mm = digests(batch.non_tensor_batch["multi_modal_inputs"][i])
+            teacher_mm = digests(teacher_multi_modal_inputs_list[i])
+            records.append(
+                {
+                    "row": i,
+                    "uid": str(uids[i]),
+                    "answer": answers[i],
+                    "hint": hint,
+                    "student_prompt_tokens": n_student[i],
+                    "teacher_prompt_tokens": n_teacher,
+                    "max_reprompt_len": int(max_reprompt_len),
+                    "teacher_prompt_below_limit": n_teacher < int(max_reprompt_len),
+                    "student_prompt_text": student_text,
+                    "teacher_prompt_text": teacher_text,
+                    "teacher_text_equals_student_text_with_hint_before_end_of_user_turn": teacher_text == expected,
+                    "hint_in_teacher_text": hint in teacher_text,
+                    "student_image_tensors": student_mm,
+                    "teacher_image_tensors": teacher_mm,
+                    "pixel_values_equal": student_mm is not None
+                    and teacher_mm is not None
+                    and student_mm.get("pixel_values") == teacher_mm.get("pixel_values"),
+                    "image_grid_thw_equal": student_mm is not None
+                    and teacher_mm is not None
+                    and student_mm.get("image_grid_thw") == teacher_mm.get("image_grid_thw"),
+                    "difference": self._image_tensor_difference(
+                        batch.non_tensor_batch["multi_modal_inputs"][i], teacher_multi_modal_inputs_list[i]
+                    ),
+                }
+            )
+        with open(path, "w") as f:
+            json.dump({"update": self.global_steps, "rows": records}, f, indent=1, ensure_ascii=False)
+
+    @staticmethod
+    def _image_tensor_difference(student_mm, teacher_mm) -> Optional[dict]:
+        """None when pixel_values and image_grid_thw are equal; else the shapes, the grid sizes and the first
+        differing values of pixel_values (when the shapes are equal)."""
+        if student_mm is None or teacher_mm is None:
+            return {"student_inputs": student_mm is not None, "teacher_inputs": teacher_mm is not None}
+        s_pv, t_pv = student_mm.get("pixel_values"), teacher_mm.get("pixel_values")
+        s_grid, t_grid = student_mm.get("image_grid_thw"), teacher_mm.get("image_grid_thw")
+        if (
+            s_pv is not None
+            and t_pv is not None
+            and s_grid is not None
+            and t_grid is not None
+            and s_pv.dtype == t_pv.dtype
+            and torch.equal(s_pv.cpu(), t_pv.cpu())
+            and torch.equal(s_grid.cpu(), t_grid.cpu())
+        ):
+            return None
+        res = {
+            "student_pixel_values_shape": None if s_pv is None else list(s_pv.shape),
+            "teacher_pixel_values_shape": None if t_pv is None else list(t_pv.shape),
+            "student_pixel_values_dtype": None if s_pv is None else str(s_pv.dtype),
+            "teacher_pixel_values_dtype": None if t_pv is None else str(t_pv.dtype),
+            "student_image_grid_thw": None if s_grid is None else s_grid.tolist(),
+            "teacher_image_grid_thw": None if t_grid is None else t_grid.tolist(),
+        }
+        if s_pv is not None and t_pv is not None and s_pv.shape == t_pv.shape:
+            s_flat, t_flat = s_pv.cpu().float().reshape(-1), t_pv.cpu().float().reshape(-1)
+            diff_idx = torch.nonzero(s_flat != t_flat).reshape(-1)
+            res["differing_value_count"] = int(diff_idx.numel())
+            res["max_abs_difference"] = float((s_flat - t_flat).abs().max())
+            first = diff_idx[:5].tolist()
+            res["first_differing"] = [
+                {"flat_index": j, "student": float(s_flat[j]), "teacher": float(t_flat[j])} for j in first
+            ]
+        return res
+
     @staticmethod
     def _extract_images_from_messages(messages: list[dict]) -> list[Image.Image]:
         images = []
@@ -1229,6 +1339,7 @@ class RayPPOTrainer:
             teacher_response_start_idx_list = []
             teacher_multi_modal_inputs_list = []
             teacher_present_mask_list = []
+            answer_list = []
 
             for i in range(batch_size):
                 self._raise_if_response_contains_visual_special_tokens(
@@ -1252,6 +1363,7 @@ class RayPPOTrainer:
 
                 if not has_answer:
                     answer = ""
+                answer_list.append(str(answer))
 
                 raw_prompt_messages = list(batch.non_tensor_batch["raw_prompt"][i])
                 teacher_messages = self._prepare_opsd_teacher_messages(
@@ -1277,6 +1389,28 @@ class RayPPOTrainer:
                 teacher_position_ids_list.append(teacher_position_ids)
                 teacher_response_start_idx_list.append(teacher_response_start_idx)
                 teacher_multi_modal_inputs_list.append(teacher_multi_modal_inputs)
+            # digest of the processor output before the share (PIXEL_VALUES_CHECK.json), as in the image-swap branch
+            digest_start = time.perf_counter()
+            teacher_pixel_values_digest = np.array(
+                [
+                    tensor_digest(m["pixel_values"]) if m is not None and "pixel_values" in m else None
+                    for m in teacher_multi_modal_inputs_list
+                ],
+                dtype=object,
+            )
+            self._teacher_digest_seconds = time.perf_counter() - digest_start
+            if os.environ.get("TEACHER_PROMPT_CHECK_PATH"):
+                self._write_teacher_prompt_check(
+                    batch,
+                    answer_list,
+                    answer_hint_template,
+                    teacher_input_ids_list,
+                    teacher_response_start_idx_list,
+                    teacher_multi_modal_inputs_list,
+                    self_distillation_cfg.max_reprompt_len,
+                )
+            # the rows of one prompt have equal teacher pixel_values: keep one tensor object for them
+            share_equal_pixel_values(teacher_multi_modal_inputs_list)
 
             teacher_input_ids = torch.nn.utils.rnn.pad_sequence(
                 teacher_input_ids_list,
@@ -1324,7 +1458,10 @@ class RayPPOTrainer:
                     "teacher_response_start_idx": torch.stack(teacher_response_start_idx_list).to(device),
                     "self_distillation_mask": teacher_present_mask,
                 },
-                non_tensors={"teacher_multi_modal_inputs": teacher_multi_modal_inputs_list},
+                non_tensors={
+                    "teacher_multi_modal_inputs": teacher_multi_modal_inputs_list,
+                    "teacher_pixel_values_digest": teacher_pixel_values_digest,
+                },
             ), metrics
 
         if use_teacher_always_on_inputs:

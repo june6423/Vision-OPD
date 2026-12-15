@@ -210,6 +210,21 @@ def optimizer_digests(opt):
             "adamw_moments_sha256": ha.hexdigest()}
 
 
+def adamw_digests(opt):
+    """sha256 of the moments (exp_avg, exp_avg_sq) of a torch.optim.AdamW, in parameter order."""
+    ha = hashlib.sha256()
+    steps = []
+    for group in opt.param_groups:
+        for p in group["params"]:
+            state = opt.state.get(p, {})
+            if not state:
+                continue
+            steps.append(int(state["step"].item()) if torch.is_tensor(state["step"]) else int(state["step"]))
+            _hash(ha, state["exp_avg"])
+            _hash(ha, state["exp_avg_sq"])
+    return {"optimizer_steps": sorted(set(steps)), "adamw_moments_sha256": ha.hexdigest()}
+
+
 def module_digest(module):
     h = hashlib.sha256()
     for p in module.parameters():
